@@ -41,3 +41,12 @@ target_sources(nam_a2_nam_core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/adapters/n
 target_include_directories(nam_a2_nam_core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/adapters/nam-core")
 target_link_libraries(nam_a2_nam_core INTERFACE nam_a2_engine)
 add_library(nam_a2::nam_core ALIAS nam_a2_nam_core)
+
+# Optional isolated extension backend (Helion A7 ARMv7/NEON/INT16/pipeline).
+# Off by default so the official engines, targets and API stay unchanged.
+option(NAM_A2_HELION_A7 "Build the Helion A7 extension backend under extensions/helion-a7" OFF)
+if(NAM_A2_HELION_A7)
+	enable_language(CXX)
+	enable_testing()
+	add_subdirectory(extensions/helion-a7)
+endif()

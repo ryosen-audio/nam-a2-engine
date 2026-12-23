@@ -1,0 +1,34 @@
+Helion A7 extension backend for nam-a2-engine
+================================================
+
+Source: Helion — https://github.com/ryosen-audio/helion
+License: Mozilla Public License, v. 2.0 (see LICENSE in this directory)
+Copyright (c) 2026 PP Kun (PPKunOfficial)
+
+Migrated/adapted files (each carries SPDX-License-Identifier: MPL-2.0 and a
+provenance comment):
+
+  include/nam_a2_helion.hpp          <- libhelion/include/helion/nam_a2.hpp
+  include/nam_a2_helion_parallel.hpp <- libhelion/include/helion/nam_parallel.hpp
+  src/nam_a2_helion_detail.hpp       <- libhelion/src/nam_a2_detail.hpp
+  src/model.cpp                      <- libhelion/src/nam_a2.cpp (portable part)
+  src/neon_armv7.cpp                 <- libhelion/src/nam_a2_neon.cpp
+  src/neon_aarch64.cpp               <- libhelion/src/nam_a2_neon_aarch64.cpp
+  src/engine.cpp                     <- libhelion/src/nam_a2.cpp (NamA2 facade)
+  src/parallel.cpp                   <- libhelion/src/nam_a2_parallel.cpp
+
+New integration/adaptation files (same MPL-2.0 license):
+  include/nam_a2full.h, include/nam_a2lite.h,
+  include/nam_a2_helion_geometry.h, src/c_api.cpp,
+  test/helion_a7_tests.cpp, CMakeLists.txt, README.md
+
+Changes from Helion:
+  * Removed Helion Arena/minilib/measure-hook/profiling dependencies in
+    favour of a self-contained span Workspace and compiler builtins.
+  * Added an upstream-style C API (nam_a2full_* / nam_a2lite_*) and CMake
+     targets/tests under extensions/helion-a7, isolated from the official
+     engines under engines/ (MIT).
+  * Uses the repository's own namb/namb_reader.{c,h} for .namb parsing.
+
+The upstream repository's LICENSE (MIT, Copyright (c) 2026 TONE3000) and
+NOTICE remain in the repository root and apply to the official files.

@@ -40,3 +40,19 @@ namb/namb_reader.{c,h}
   From TONE3000's nam-binary-loader
   (https://github.com/tone-3000/nam-binary-loader), MIT License,
   Copyright (c) 2026 TONE3000: the same terms as this repository (LICENSE).
+
+extensions/helion-a7/
+
+  The Helion A7 extension backend in extensions/helion-a7 is derived from
+  Helion (https://github.com/ryosen-audio/helion), licensed under the
+  Mozilla Public License, v. 2.0; see extensions/helion-a7/LICENSE and the
+  copyright/origin notice at the top of each file:
+
+    Copyright (c) 2026 PP Kun (PPKunOfficial)
+    Modifications for nam-a2-engine integration, 2026.
+
+  The original upstream engines (engines/*), namb/, reference/, adapters/,
+  test/, bench/, example/ and the rest of this repository remain under the
+  MIT License (see LICENSE). The extension is isolated under a subdirectory
+  with its own LICENSE and is built only with -DNAM_A2_HELION_A7=ON
+  (or by linking the nam_a2::helion_a7 CMake target).
