@@ -33,6 +33,10 @@ set_target_properties(nam_a2_helion_a7 PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
 target_compile_options(nam_a2_helion_a7 PRIVATE
     -Wall -Wextra -Wno-unused-parameter
+    # 与 Helion / 上游嵌入式约束一致：无异常、无 RTTI、无 unwind 表，便于
+    # freestanding 符号闭合（不引入 __cxa_*/__gxx_personality_v0/terminate）。
+    -fno-exceptions -fno-rtti -fno-threadsafe-statics
+    -fno-unwind-tables -fno-asynchronous-unwind-tables
     # 与 Helion 原构建一致：允许 FMA 收缩；与上游 golden 的误差在 accuracy 容差内。
     -ffp-contract=fast)
 
