@@ -58,9 +58,9 @@ struct LiteCInstance {
     const nam_a2_helion_lite_weights_t* weights{nullptr};
 };
 
-static_assert(sizeof(FullCInstance) <= NAM_A2HELION_FULL_INST_BYTES,
+static_assert(sizeof(FullCInstance) <= NAM_A2_HELION_FULL_INST_BYTES,
               "nam_a2_helion_full_t opaque storage too small");
-static_assert(sizeof(LiteCInstance) <= NAM_A2HELION_LITE_INST_BYTES,
+static_assert(sizeof(LiteCInstance) <= NAM_A2_HELION_LITE_INST_BYTES,
               "nam_a2_helion_lite_t opaque storage too small");
 
 inline FullCInstance* full_instance(nam_a2_helion_full_t* inst) noexcept {
@@ -85,14 +85,14 @@ void nam_a2_helion_full_init(nam_a2_helion_full_t* inst, const nam_a2_helion_ful
     const std::span<std::byte> arena(reinterpret_cast<std::byte*>(state->opaque),
                                      sizeof(state->opaque));
     if (!fi->model.init(arena, NAM_A2_HELION_FULL_MAX_BUFFER_SIZE)) return;
-    (void)fi->model.load_weights(weights->raw, NAM_A2HELION_FULL_RAW_WEIGHTS, false);
+    (void)fi->model.load_weights(weights->raw, NAM_A2_HELION_FULL_RAW_WEIGHTS, false);
 }
 
 void nam_a2_helion_full_set_weights(nam_a2_helion_full_t* inst, const nam_a2_helion_full_weights_t* weights) {
     if (inst == nullptr || weights == nullptr) return;
     auto* fi = nam_a2::helion::full_instance(inst);
     fi->weights = weights;
-    (void)fi->model.load_weights(weights->raw, NAM_A2HELION_FULL_RAW_WEIGHTS, false);
+    (void)fi->model.load_weights(weights->raw, NAM_A2_HELION_FULL_RAW_WEIGHTS, false);
 }
 
 void nam_a2_helion_full_reset(nam_a2_helion_full_t* inst) {
@@ -116,10 +116,10 @@ void nam_a2_helion_full_process(nam_a2_helion_full_t* inst, const float* const* 
 
 int nam_a2_helion_full_load_weights(nam_a2_helion_full_weights_t* dst, const float* weights, int num_weights) {
     if (dst == nullptr || weights == nullptr ||
-        num_weights != static_cast<int>(NAM_A2HELION_FULL_RAW_WEIGHTS))
+        num_weights != static_cast<int>(NAM_A2_HELION_FULL_RAW_WEIGHTS))
         return -1;
     __builtin_memcpy(dst->raw, weights,
-                     NAM_A2HELION_FULL_RAW_WEIGHTS * sizeof(float));
+                     NAM_A2_HELION_FULL_RAW_WEIGHTS * sizeof(float));
     return 0;
 }
 
@@ -131,14 +131,14 @@ void nam_a2_helion_lite_init(nam_a2_helion_lite_t* inst, const nam_a2_helion_lit
     const std::span<std::byte> arena(reinterpret_cast<std::byte*>(state->opaque),
                                      sizeof(state->opaque));
     if (!li->model.init(arena, NAM_A2_HELION_LITE_MAX_BUFFER_SIZE)) return;
-    (void)li->model.load_weights(weights->raw, NAM_A2HELION_LITE_RAW_WEIGHTS, false);
+    (void)li->model.load_weights(weights->raw, NAM_A2_HELION_LITE_RAW_WEIGHTS, false);
 }
 
 void nam_a2_helion_lite_set_weights(nam_a2_helion_lite_t* inst, const nam_a2_helion_lite_weights_t* weights) {
     if (inst == nullptr || weights == nullptr) return;
     auto* li = nam_a2::helion::lite_instance(inst);
     li->weights = weights;
-    (void)li->model.load_weights(weights->raw, NAM_A2HELION_LITE_RAW_WEIGHTS, false);
+    (void)li->model.load_weights(weights->raw, NAM_A2_HELION_LITE_RAW_WEIGHTS, false);
 }
 
 void nam_a2_helion_lite_reset(nam_a2_helion_lite_t* inst) {
@@ -162,10 +162,10 @@ void nam_a2_helion_lite_process(nam_a2_helion_lite_t* inst, const float* const* 
 
 int nam_a2_helion_lite_load_weights(nam_a2_helion_lite_weights_t* dst, const float* weights, int num_weights) {
     if (dst == nullptr || weights == nullptr ||
-        num_weights != static_cast<int>(NAM_A2HELION_LITE_RAW_WEIGHTS))
+        num_weights != static_cast<int>(NAM_A2_HELION_LITE_RAW_WEIGHTS))
         return -1;
     __builtin_memcpy(dst->raw, weights,
-                     NAM_A2HELION_LITE_RAW_WEIGHTS * sizeof(float));
+                     NAM_A2_HELION_LITE_RAW_WEIGHTS * sizeof(float));
     return 0;
 }
 

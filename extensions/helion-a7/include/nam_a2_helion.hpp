@@ -346,9 +346,12 @@ class Engine {
     [[nodiscard]] std::uint32_t sample_rate() const noexcept;
     [[nodiscard]] const char* arch_name() const noexcept;
 
-    // 精度档位（控制线程）。切到 int16 会先用内置探针定标（约 0.21 s），
-    // 并重新 prewarm；失败（非 NEON、Lite 模型、未加载）时保持当前档位并返回 false。
-    // 切回 f32 会重跑 FP32 prewarm（约 0.13 s），因为两条路径的历史互不复用。
+    // 精度档位（控制线程）。未 init 或未加载模型返回 false；precision 与当前
+    // 档位相同（已加载）时直接返回 true（幂等：不 drain、不 reset_pipeline、
+    // 不重跑 prewarm，不打断在途 tail/fallback）。实际切到 int16 会先 drain
+    // 已接受 tail，再用内置探针定标（约 0.21 s）并重新 prewarm；失败（非 NEON、
+    // Lite 模型）时保持当前档位并返回 false。切回 f32 会重跑 FP32 prewarm
+    // （约 0.13 s），因为两条路径的历史互不复用。
     [[nodiscard]] bool set_precision(Precision precision) noexcept;
     [[nodiscard]] Precision precision() const noexcept { return precision_; }
     [[nodiscard]] bool int16_supported() const noexcept { return FullInt16::available(); }

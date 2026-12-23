@@ -177,7 +177,17 @@ void ParallelService::run() noexcept {
     for (;;) {
         const std::uint32_t t = tail_.load(std::memory_order_relaxed);
         if (t == head_.load(std::memory_order_acquire)) {
-            if (stop_.load(std::memory_order_acquire)) return;
+            if (stop_.load(std::memory_order_acquire)) {
+                // 看到 stop_ 后必须重新 acquire 读取 head_ 才能退出：worker 可能
+                // 在读到“空队列”后被抢占，期间音频线程 publish 并完成
+                // active_submits_--，stop() 随后置 stop_=true 并 join；若这里直接
+                // return 会漏执行已接受任务（done 永不写回，drain 永久自旋）。
+                // stop_ 的 store 发生在 active_submits_ 归零之后，与 head_ 的
+                // release store 形成 happens-before，因此重新读取可保证看到
+                // 已发布任务；非空则回到循环顶部执行。
+                if (t == head_.load(std::memory_order_acquire)) return;
+                continue;
+            }
             // 空闲即短睡：绝不能空转，否则 SCHED_FIFO 会触发 RT 带宽节流。
             struct timespec ts{};
             ts.tv_nsec = kIdleSleepNs;

@@ -275,6 +275,42 @@ void test_process_bounds_guard() {
     check(zeros && guard_ok(buf, cap, 7.0F),
           "Model::process_tail 无效输入截断为 max_frames 个零且 guard 不变");
 
+    // process_prefix / process_tail / process_split 有效输入 n > max_frames：
+    // 按 cap 截断，仅写 cap 对应的 boundary/head_partial/output 区并保留 guard。
+    const std::size_t ch = 8U * cap;
+    std::vector<float> bd_ref(ch, 0.0F), hp_ref(ch, 0.0F);
+    m.reset();
+    m.process_prefix(in.data(), cap, bd_ref.data(), hp_ref.data(), 9U);
+
+    std::vector<float> bd3(ch + 8U, 7.0F), hp3(ch + 8U, 7.0F);
+    m.reset();
+    m.process_prefix(in.data(), 3U * cap, bd3.data(), hp3.data(), 9U);
+    const bool prefix_same =
+        std::memcmp(bd3.data(), bd_ref.data(), ch * sizeof(float)) == 0 &&
+        std::memcmp(hp3.data(), hp_ref.data(), ch * sizeof(float)) == 0;
+    check(prefix_same && guard_ok(bd3, ch, 7.0F) && guard_ok(hp3, ch, 7.0F),
+          "Model::process_prefix 有效 n>max_frames 截断并保持 guard");
+
+    std::vector<float> out_tail(cap + 8U, 7.0F);
+    m.reset();
+    m.process_prefix(in.data(), cap, bd_ref.data(), hp_ref.data(), 9U);
+    m.process_tail(in.data(), 3U * cap, bd_ref.data(), hp_ref.data(), out_tail.data(), 9U);
+    const bool tail_same =
+        std::memcmp(out_tail.data(), ref.data(), cap * sizeof(float)) == 0;
+    check(tail_same && guard_ok(out_tail, cap, 7.0F),
+          "Model::process_tail 有效 n>max_frames 截断并保持 guard");
+
+    std::vector<float> out_split(cap + 8U, 7.0F);
+    std::vector<float> bd_split(ch + 8U, 7.0F), hp_split(ch + 8U, 7.0F);
+    m.reset();
+    m.process_split(in.data(), out_split.data(), 3U * cap, bd_split.data(),
+                    hp_split.data(), 9U);
+    const bool split_same =
+        std::memcmp(out_split.data(), ref.data(), cap * sizeof(float)) == 0;
+    check(split_same && guard_ok(out_split, cap, 7.0F) &&
+              guard_ok(bd_split, ch, 7.0F) && guard_ok(hp_split, ch, 7.0F),
+          "Model::process_split 有效 n>max_frames 截断并保持 guard");
+
     // 从未 init 的 Model max_frames_==0：截断为 0，不写任何输出。
     Full cold;
     std::fill(buf.begin(), buf.end(), 7.0F);
@@ -311,6 +347,13 @@ void test_process_bounds_guard() {
             if (buf[i] != 0.0F) zeros = false;
         const bool ok_tail = zeros && guard_ok(buf, cap, 7.0F);
 
+        std::vector<float> stub_bd(8U * cap + 8U, 6.0F);
+        std::vector<float> stub_hp(8U * cap + 8U, 6.0F);
+        q.process_prefix(in.data(), 3U * cap, stub_bd.data(), stub_hp.data(), 9U);
+        bool prefix_untouched = true;
+        for (float v : stub_bd) prefix_untouched = prefix_untouched && (v == 6.0F);
+        for (float v : stub_hp) prefix_untouched = prefix_untouched && (v == 6.0F);
+
         q.process(in.data(), nullptr, 3U * cap); // 空输出安全
         Full cold_fp;
         FullInt16 cold_q(cold_fp);
@@ -318,8 +361,8 @@ void test_process_bounds_guard() {
         cold_q.process(in.data(), buf.data(), 3U * cap);
         untouched = true;
         for (float v : buf) untouched = untouched && (v == 7.0F);
-        check(fp_ok && ok_in && ok_null && ok_tail && untouched,
-              "FullInt16 stub 先截断后零填充（cap 缓冲/空输入/tail/max_frames=0）");
+        check(fp_ok && ok_in && ok_null && ok_tail && prefix_untouched && untouched,
+              "FullInt16 stub 先截断/无效 prefix，cap 缓冲/guard 不越界");
     }
 #endif
 }
@@ -710,6 +753,58 @@ void test_parallel_service_safety() {
 #endif
 }
 
+#if NAM_A2_HELION_PARALLEL_AVAILABLE
+void test_parallel_stop_lost_wakeup_stress() {
+    // 压力/交错回归：worker 空闲分支（head 空 -> stop_ 检查）与音频线程
+    // submit、控制线程 stop 三方竞争；覆盖“空队列检查后 publish -> stop ->
+    // worker 直接 return”的丢任务窗口。旧实现会偶发 calls/done 为 0 而
+    // submit 已返回 true。
+    constexpr int kRounds = 400;
+    bool ok = true;
+    int accepted_rounds = 0;
+    for (int round = 0; round < kRounds && ok; ++round) {
+        ParallelService s;
+        if (!s.start(0, 0)) {
+            ok = false;
+            break;
+        }
+        std::atomic<std::uint32_t> calls{0};
+        std::atomic<std::uint32_t> done{0};
+        std::atomic<bool> accepted{false};
+        std::atomic<bool> go{false};
+        std::atomic<bool> attempting{false};
+        std::thread producer([&] {
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            attempting.store(true, std::memory_order_release);
+            ParallelJob job{};
+            job.model = &calls;
+            job.tail = &counting_tail;
+            job.done = &done;
+            job.seq = 1U;
+            accepted.store(s.submit(job), std::memory_order_release);
+        });
+        go.store(true, std::memory_order_release);
+        while (!attempting.load(std::memory_order_acquire)) std::this_thread::yield();
+        const int delay = round & 7;
+        for (int i = 0; i < delay; ++i) cpu_relax();
+        if ((round & 3) == 3) std::this_thread::yield();
+        s.stop();
+        producer.join();
+        const bool was_accepted = accepted.load(std::memory_order_acquire);
+        const std::uint32_t c = calls.load(std::memory_order_relaxed);
+        const std::uint32_t d = done.load(std::memory_order_relaxed);
+        if (was_accepted) {
+            ++accepted_rounds;
+            if (c != 1U || d != 1U) ok = false;
+        } else if (c != 0U || d != 0U) {
+            ok = false;
+        }
+    }
+    check(ok && accepted_rounds > 0,
+          "ParallelService：并发 submit/stop 压力交错（空闲 stop 窗口不丢任务/done）");
+}
+#endif
+
 void test_pipeline_mixed_blocks() {
     ModelRunner ref_runner, par_runner;
     const bool loaded = ref_runner.init("weights/a2full.namb", 64U) &&
@@ -886,8 +981,8 @@ void test_pipeline_mixed_blocks() {
 
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
 void test_pipeline_audio_stop() {
-    constexpr std::uint32_t cap = 64U;
-    constexpr std::uint32_t blocks = 24U;
+    constexpr std::uint32_t cap = 256U;
+    constexpr std::uint32_t blocks = 8U;
     ModelRunner ref_runner, par_runner;
     const bool loaded = ref_runner.init("weights/a2full.namb", cap) &&
                         par_runner.init("weights/a2full.namb", cap);
@@ -920,19 +1015,25 @@ void test_pipeline_audio_stop() {
     std::atomic<bool> in_process{false};
     std::thread audio([&] {
         for (std::uint32_t b = 0; b < blocks; ++b) {
-            in_process.store(true, std::memory_order_release);
+            in_process.store(true, std::memory_order_seq_cst);
             par_runner.engine().process(input.data() + b * cap, out.data() + b * cap, cap);
-            in_process.store(false, std::memory_order_release);
-            progress.fetch_add(1U, std::memory_order_release);
+            in_process.store(false, std::memory_order_seq_cst);
+            progress.fetch_add(1U, std::memory_order_seq_cst);
         }
     });
-    // 等第一块建立 +1 block 延迟，并尽量在音频线程下一块处理过程中调用 stop。
-    while (progress.load(std::memory_order_acquire) < 1U) std::this_thread::yield();
-    while (progress.load(std::memory_order_acquire) < blocks &&
-           !in_process.load(std::memory_order_acquire)) {
+    // 等第一块建立 +1 block 延迟；再用 atomic 标志握手确认调用 stop 时
+    // 音频线程正位于 Engine::process() 内（cap=256 放大单次调用窗口）。
+    while (progress.load(std::memory_order_seq_cst) < 1U) std::this_thread::yield();
+    bool stop_overlapped = false;
+    while (progress.load(std::memory_order_seq_cst) < blocks) {
+        if (in_process.load(std::memory_order_seq_cst) &&
+            in_process.load(std::memory_order_seq_cst)) {
+            stop_overlapped = true;
+            break;
+        }
         std::this_thread::yield();
     }
-    service.stop(); // 与音频线程并发调用
+    service.stop(); // 与音频线程中的 process() 并发
     audio.join();
     bool ok = true;
     bool signal = false;
@@ -942,8 +1043,8 @@ void test_pipeline_audio_stop() {
         signal = signal || std::fabs(want) > 1e-5F;
     }
     par_runner.engine().set_nam_parallel(nullptr, false, 0U);
-    check(progress.load(std::memory_order_acquire) == blocks && ok && signal,
-          "音频线程运行中 ParallelService::stop：有界返回、已接受任务完成且输出保持延迟");
+    check(progress.load(std::memory_order_seq_cst) == blocks && stop_overlapped && ok && signal,
+          "音频线程运行中 ParallelService::stop（stop 时 process 在途）：有界返回且输出保持延迟");
 }
 #endif
 
@@ -1295,6 +1396,31 @@ void test_int16_bounds_guard() {
     const bool realloc_ok = q.allocate(std::span<std::byte>(q_mem).subspan(1U)) && q.prepare();
     check(realloc_ok, "FullInt16::invalidate 后重新 allocate/prepare 恢复");
 
+    // 有效输入 n > max_frames：prefix/tail 只写 cap 对应区域并保持 guard。
+    {
+        const std::size_t ch = 8U * cap;
+        std::vector<float> bd_ref(ch, 0.0F), hp_ref(ch, 0.0F);
+        std::vector<float> out_ref_tail(cap + 8U, 6.0F);
+        q.reset();
+        q.process_prefix(in.data(), cap, bd_ref.data(), hp_ref.data(), 9U);
+        q.process_tail(in.data(), cap, bd_ref.data(), hp_ref.data(), out_ref_tail.data(), 9U);
+
+        std::vector<float> bd3(ch + 8U, 6.0F), hp3(ch + 8U, 6.0F);
+        std::vector<float> out3(cap + 8U, 6.0F);
+        q.reset();
+        q.process_prefix(in.data(), 3U * cap, bd3.data(), hp3.data(), 9U);
+        const bool prefix_same =
+            std::memcmp(bd3.data(), bd_ref.data(), ch * sizeof(float)) == 0 &&
+            std::memcmp(hp3.data(), hp_ref.data(), ch * sizeof(float)) == 0 &&
+            guard_ok(bd3, ch, 6.0F) && guard_ok(hp3, ch, 6.0F);
+        q.process_tail(in.data(), 3U * cap, bd3.data(), hp3.data(), out3.data(), 9U);
+        const bool tail_same =
+            std::memcmp(out3.data(), out_ref_tail.data(), cap * sizeof(float)) == 0 &&
+            guard_ok(out3, cap, 6.0F);
+        check(prefix_same, "FullInt16::process_prefix 有效 n>max_frames 截断并保持 guard");
+        check(tail_same, "FullInt16::process_tail 有效 n>max_frames 截断并保持 guard");
+    }
+
     // process_tail 未 ready 路径同样先截断后零填充。
     q.invalidate();
     std::fill(buf.begin(), buf.end(), 5.0F);
@@ -1361,6 +1487,9 @@ int run_all() {
     test_pipeline_f32();
     test_split_single_thread();
     test_parallel_service_safety();
+#if NAM_A2_HELION_PARALLEL_AVAILABLE
+    test_parallel_stop_lost_wakeup_stress();
+#endif
     test_pipeline_mixed_blocks();
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
     test_pipeline_audio_stop();
@@ -1385,6 +1514,9 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--emit-int16") == 0) return run_emit(argc, argv, true);
     if (argc >= 2 && std::strcmp(argv[1], "--pipeline-mixed") == 0) {
         test_parallel_service_safety();
+#if NAM_A2_HELION_PARALLEL_AVAILABLE
+        test_parallel_stop_lost_wakeup_stress();
+#endif
         test_pipeline_mixed_blocks();
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
         test_pipeline_audio_stop();

@@ -5,8 +5,8 @@
  * names used by that harness onto the isolated nam_a2_helion_lite_* C API.
  * Not part of the public extension API; HAS_PREWARM_CONSTANT is absent.
  */
-#ifndef NAM_A2HELION_TEST_COMPAT_LITE_H
-#define NAM_A2HELION_TEST_COMPAT_LITE_H
+#ifndef NAM_A2_HELION_TEST_COMPAT_LITE_H
+#define NAM_A2_HELION_TEST_COMPAT_LITE_H
 
 #include "nam_a2_helion_lite.h"
 
@@ -27,4 +27,4 @@ typedef nam_a2_helion_lite_state_t nam_a2lite_state_t;
 #define nam_a2lite_process nam_a2_helion_lite_process
 #define nam_a2lite_load_weights nam_a2_helion_lite_load_weights
 
-#endif /* NAM_A2HELION_TEST_COMPAT_LITE_H */
+#endif /* NAM_A2_HELION_TEST_COMPAT_LITE_H */

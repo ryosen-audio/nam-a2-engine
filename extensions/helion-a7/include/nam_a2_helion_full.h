@@ -47,17 +47,17 @@ extern "C" {
 
 /* Raw capture weights in .namb / NeuralAmpModelerCore set_weights_ order. */
 typedef struct NAM_A2_HELION_ALIGNED(32) nam_a2_helion_full_weights_t {
-    float raw[NAM_A2HELION_FULL_RAW_WEIGHTS];
+    float raw[NAM_A2_HELION_FULL_RAW_WEIGHTS];
 } nam_a2_helion_full_weights_t;
 
 /* Extension backend arena (rings + packed weights + head); opaque to C. */
 typedef struct NAM_A2_HELION_ALIGNED(32) nam_a2_helion_full_state_t {
-    unsigned char opaque[NAM_A2HELION_FULL_STATE_BYTES(NAM_A2_HELION_FULL_MAX_BUFFER_SIZE)];
+    unsigned char opaque[NAM_A2_HELION_FULL_STATE_BYTES(NAM_A2_HELION_FULL_MAX_BUFFER_SIZE)];
 } nam_a2_helion_full_state_t;
 
 /* One running engine. Fields are private. */
 typedef struct NAM_A2_HELION_ALIGNED(32) nam_a2_helion_full_t {
-    unsigned char opaque[NAM_A2HELION_FULL_INST_BYTES];
+    unsigned char opaque[NAM_A2_HELION_FULL_INST_BYTES];
 } nam_a2_helion_full_t;
 
 /* Bind an instance to a capture and a state, and reset it. */

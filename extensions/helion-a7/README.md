@@ -71,7 +71,9 @@ nam_a2_helion_full_process(&inst, in, out, frames);
   `process` 允许 input/output 同缓冲。
 - **明确缺失**：不提供 `prewarm_constant`（不定义 `HAS_PREWARM_CONSTANT`）与
   内建/烘焙权重接口；INT16 与流水线只在 C++ 扩展 API 中提供。
-- 结构体尺寸由 `NAM_A2_HELION_*_MAX_BUFFER_SIZE`（默认 64）在头文件里用宏算出，
+- 结构体尺寸由公开宏 `NAM_A2_HELION_FULL_MAX_BUFFER_SIZE` /
+  `NAM_A2_HELION_LITE_MAX_BUFFER_SIZE`（默认 64）与 `NAM_A2_HELION_FULL_STATE_BYTES` /
+  `NAM_A2_HELION_FULL_INST_BYTES`（Lite 同理）在头文件里用宏算出，
   `src/c_api.cpp` 用 `static_assert` 与 C++ `arena_bytes` 逐项校验。
 - 上游 `test/accuracy/accuracy.c` 通过 `test/compat/nam_a2full.h` /
   `nam_a2lite.h` 测试专用 shim 映射到本 API（仅用于对拍，不属于公共 ABI）。
@@ -108,14 +110,21 @@ nam_a2_helion_full_process(&inst, in, out, frames);
     以单核处理当前输入并保持同一 `max_frames` 样本延迟，不与 worker 并发访问
     `layers_`/`head_`，也不丢上一块输出；fallback 一旦进入，之后即使再传
     `max_frames` block 也保持该路径；
-  - `reset()` / `prewarm()` / `load_namb()` / `set_precision()` /
+  - `reset()` / `prewarm()` / `load_namb()` / 实际切档的 `set_precision()` /
     `set_nam_parallel()` / `init()` 都经 `reset_pipeline()` 清空 pending 队列与
-    fallback 状态；其中 `reset()` 清空模型历史，若 service 仍 attach 且 active，
-    之后的新 `max_frames` block 恢复并行双缓冲并从静音填充重新建立延迟；
+    fallback 状态（同档位 `set_precision` 幂等提前返回，不调用）；其中
+    `reset()` 清空模型历史，若 service 仍 attach 且 active，之后的新
+    `max_frames` block 恢复并行双缓冲并从静音填充重新建立延迟；
   - `parallel_active()` 仅在已 init、已请求/attach、service 处于 Running、
     A2-Full f32/int16 可用且**未处于 fallback** 时返回 true；
-  - A2-Lite、无服务、无 pthread/停止后自动回落单核（无额外延迟）；
-  - `set_precision(Precision::int16)` 仅 A2-Full + ARMv7 NEON 可用，失败保持原档位。
+  - A2-Lite、无服务、无 pthread 时直接回落单核（无额外延迟）；若 `stop()` 发生时
+    已建立流水线延迟，则按并发契约先同步完成已接受 tail 并在下一次 `process()`
+    进入 pending fallback，保持 `max_frames` 样本延迟且不丢已接受任务；只有尚未
+    建立 pending 就停止/无服务时才直接单核无额外延迟；
+  - `set_precision(p)`：未 init/未加载模型返回 false；`p` 与当前档位相同（已加载）
+    时直接返回 true（幂等，不 drain、不 `reset_pipeline`、不重跑 prewarm，不打断
+    在途 tail/fallback）；实际切档会先 drain 已接受 tail、reset_pipeline 并重新
+    prewarm；int16 仅 A2-Full + ARMv7 NEON 可用，失败保持原档位并返回 false。
 - `ParallelService` 并发契约：
   - `start()`/`stop()` 是控制线程调用，彼此及其他 Engine 控制方法串行；
     **`stop()` 允许与音频线程 `Engine::process()` 并发**（唯一允许的并发控制
@@ -171,12 +180,15 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
   `reset()` 清除 fallback 并恢复并行路径；直接 `ParallelService::stop()` 后
   在途 tail 完成、drain 有界返回、`parallel_active` 回退且 pending 输出可取回；
   `ParallelService` 并发 stop：音频线程持续 submit 时 stop 有界返回、已接受
-  任务全部执行并写回 done、stop 后拒绝新 submit、重新 start 可恢复；音频线程
-  运行 `Engine::process` 中并发 stop 输出仍保持 `max_frames` 延迟；
-- 截断/边界 guard：`Model::process`/`process_tail` 与 `FullInt16` stub/ARM 路径用
-  “恰好 max_frames 输出区 + 紧邻 guard”验证 `n > max_frames`、空输入、未加载/
-  未 ready、空输出、未初始化 `max_frames=0`、allocate 失败都只写最多
-  `max_frames` 个零且不越界；
+  任务全部执行并写回 done、stop 后拒绝新 submit、重新 start 可恢复；400 轮
+  submit/stop 并发压力交错覆盖 worker 空闲分支丢任务窗口；音频线程运行
+  `Engine::process`（atomic 标志握手确认 stop 时 process 在途）中并发 stop
+  输出仍保持 `max_frames` 延迟；
+- 截断/边界 guard：`Model::process`/`process_tail`/`process_prefix`/`process_split`
+  与 `FullInt16` stub/ARM `process`/`process_prefix`/`process_tail` 用
+  “恰好 max_frames 输出区 + 紧邻 guard”验证有效输入及无效路径 `n > max_frames`、
+  空输入、未加载/未 ready、空输出、未初始化 `max_frames=0`、allocate 失败都只写
+  最多 cap 对应区域/零且不越界；
 - 生命周期失败安全：`Model`/`Engine` 正常 init/load 后以小 arena 重初始化失败，
   `process/reset/prewarm` 安全输出静音且不崩，再以有效 arena 初始化恢复正常；
 - 隔离 C API 冒烟：`nam_a2_helion_full_*` / `nam_a2_helion_lite_*` 权重校验、

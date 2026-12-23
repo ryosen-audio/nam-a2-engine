@@ -7,8 +7,8 @@
  * official layout/version macros, and must not be installed or included by
  * product code. HAS_PREWARM_CONSTANT is intentionally not defined.
  */
-#ifndef NAM_A2HELION_TEST_COMPAT_FULL_H
-#define NAM_A2HELION_TEST_COMPAT_FULL_H
+#ifndef NAM_A2_HELION_TEST_COMPAT_FULL_H
+#define NAM_A2_HELION_TEST_COMPAT_FULL_H
 
 #include "nam_a2_helion_full.h"
 
@@ -29,4 +29,4 @@ typedef nam_a2_helion_full_state_t nam_a2full_state_t;
 #define nam_a2full_process nam_a2_helion_full_process
 #define nam_a2full_load_weights nam_a2_helion_full_load_weights
 
-#endif /* NAM_A2HELION_TEST_COMPAT_FULL_H */
+#endif /* NAM_A2_HELION_TEST_COMPAT_FULL_H */
