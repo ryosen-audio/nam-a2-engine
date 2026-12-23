@@ -60,11 +60,13 @@ void* ParallelService::entry(void* ctx) {
 bool ParallelService::start(std::uint32_t core, int priority) noexcept {
     // 校验 core 上界/当前允许集合；非法请求直接失败，调用方回落单核。
     if (!core_in_range(core)) return false;
-    if (has_thread_) stop();
+    if (has_thread_.load(std::memory_order_acquire)) stop();
 
     head_.store(0U, std::memory_order_relaxed);
     tail_.store(0U, std::memory_order_relaxed);
+    active_submits_.store(0U, std::memory_order_relaxed);
     stop_.store(false, std::memory_order_relaxed);
+    state_.store(kStopped, std::memory_order_release);
     core_ = core;
 
     pthread_attr_t attr;
@@ -85,7 +87,7 @@ bool ParallelService::start(std::uint32_t core, int priority) noexcept {
         pthread_attr_t plain;
         if (pthread_attr_init(&plain) != 0) {
             pthread_attr_destroy(&attr);
-            has_thread_ = false;
+            has_thread_.store(false, std::memory_order_release);
             return false;
         }
         (void)pthread_attr_setstacksize(&plain, kWorkerStackBytes);
@@ -98,27 +100,65 @@ bool ParallelService::start(std::uint32_t core, int priority) noexcept {
     }
     pthread_attr_destroy(&attr);
     if (rc != 0) {
-        has_thread_ = false;
+        has_thread_.store(false, std::memory_order_release);
         return false;
     }
 
-    has_thread_ = true;
+    has_thread_.store(true, std::memory_order_release);
+    state_.store(kRunning, std::memory_order_release);
     return true;
 }
 
 void ParallelService::stop() noexcept {
-    if (!has_thread_) return;
-    stop_.store(true, std::memory_order_release);
+    if (!has_thread_.load(std::memory_order_acquire)) {
+        state_.store(kStopped, std::memory_order_release);
+        return;
+    }
+    // 先拒绝新 submit；已进入 submit 的调用要么完成发布，要么观察到
+    // Stopping 后退出。worker 在这段时间仍运行并排空队列，因此 stop()
+    // 不会被持续提交拖死。
+    state_.store(kStopping, std::memory_order_seq_cst);
+    std::uint32_t spins = 0;
+    while (active_submits_.load(std::memory_order_seq_cst) != 0U) {
+        cpu_relax();
+        if ((++spins & 0x3FFFU) == 0U) parallel_relax_slow();
+    }
+    // 此时没有发布者，且 state != Running；worker 排空队列后看到 stop_ 退出。
+    stop_.store(true, std::memory_order_seq_cst);
     pthread_join(thread_, nullptr);
-    has_thread_ = false;
+    has_thread_.store(false, std::memory_order_release);
+    head_.store(0U, std::memory_order_relaxed);
+    tail_.store(0U, std::memory_order_relaxed);
+    stop_.store(false, std::memory_order_relaxed);
+    state_.store(kStopped, std::memory_order_release);
 }
 
-void ParallelService::submit(const ParallelJob& job) noexcept {
+bool ParallelService::submit(const ParallelJob& job) noexcept {
+    // 快速拒绝 stopped/stopping：避免停止后的持续调用干扰 active_submits_。
+    if (state_.load(std::memory_order_seq_cst) != kRunning) return false;
+    active_submits_.fetch_add(1U, std::memory_order_seq_cst);
+    // 与 stop() 的 store(Stopping)+读取 active_submits_ 配对：若 stop 在本调用
+    // fetch_add 之前开始，这里必看到非 Running 并放弃；若在之后开始，stop
+    // 必看到 active_submits_ != 0 并等待本调用退出。
+    if (state_.load(std::memory_order_seq_cst) != kRunning) {
+        active_submits_.fetch_sub(1U, std::memory_order_seq_cst);
+        return false;
+    }
+
     std::uint32_t h = head_.load(std::memory_order_relaxed);
-    while (h - tail_.load(std::memory_order_acquire) >= kQueue)
+    std::uint32_t spins = 0;
+    while (h - tail_.load(std::memory_order_acquire) >= kQueue) {
+        if (state_.load(std::memory_order_seq_cst) != kRunning) {
+            active_submits_.fetch_sub(1U, std::memory_order_seq_cst);
+            return false;
+        }
         cpu_relax();
+        if ((++spins & 0x3FFFU) == 0U) parallel_relax_slow();
+    }
     jobs_[h & kMask] = job;
     head_.store(h + 1U, std::memory_order_release);
+    active_submits_.fetch_sub(1U, std::memory_order_seq_cst);
+    return true;
 }
 
 void ParallelService::run() noexcept {
@@ -166,8 +206,9 @@ bool ParallelService::start(std::uint32_t core, int priority) noexcept {
 
 void ParallelService::stop() noexcept {}
 
-void ParallelService::submit(const ParallelJob& job) noexcept {
+bool ParallelService::submit(const ParallelJob& job) noexcept {
     (void)job;
+    return false;
 }
 
 void ParallelService::run() noexcept {}

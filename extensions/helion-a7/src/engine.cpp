@@ -133,6 +133,17 @@ void Engine::reset_pipeline() noexcept {
         rt::memset(pending_out_, 0, max_frames_ * sizeof(float));
 }
 
+void Engine::wait_for_done(std::uint32_t target, bool* waited) noexcept {
+    bool local_waited = false;
+    std::uint32_t spins = 0;
+    while (static_cast<std::int32_t>(done_seq_.load(std::memory_order_acquire) - target) < 0) {
+        local_waited = true;
+        cpu_relax();
+        if ((++spins & 0x3FFFU) == 0U) parallel_relax_slow();
+    }
+    if (waited != nullptr && local_waited) *waited = true;
+}
+
 void Engine::nam_parallel_drain() noexcept {
     if (service_ == nullptr) return;
     std::uint32_t spins = 0;
@@ -158,6 +169,7 @@ void Engine::set_nam_parallel(ParallelService* service, bool enabled,
 
 bool Engine::parallel_active() const noexcept {
     if (!inited_ || !parallel_ || service_ == nullptr || !service_->active()) return false;
+    if (pipeline_fallback_) return false;
     if (kind_ != NambA2Kind::full) return false;
     if (precision_ == Precision::int16) return full_int16_.ready();
     return precision_ == Precision::f32 && full_.loaded();
@@ -183,12 +195,7 @@ void Engine::process_parallel(const float* in, float* out, std::size_t n) noexce
     const std::uint32_t seq = submitted_.load(std::memory_order_relaxed) + 1U;
     const std::uint32_t slot = seq & 1U;
     // 复用 slot 前确认 tail (seq-2) 已读完；正常上一块已经等过，不会自旋。
-    std::uint32_t spins = 0;
-    while (static_cast<std::int32_t>(done_seq_.load(std::memory_order_acquire) -
-                                     (seq - 2U)) < 0) {
-        cpu_relax();
-        if ((++spins & 0x3FFFU) == 0U) parallel_relax_slow();
-    }
+    if (seq >= 3U) wait_for_done(seq - 2U, nullptr);
 
     rt::memcpy(dry_[slot], in, n * sizeof(float));
 
@@ -210,17 +217,30 @@ void Engine::process_parallel(const float* in, float* out, std::size_t n) noexce
         job.model = &full_;
         job.tail = &full_tail;
     }
-    service_->submit(job);
-
+    const bool accepted = service_->submit(job);
     bool waited = false;
-    if (seq >= 2U) {
-        spins = 0;
-        while (static_cast<std::int32_t>(done_seq_.load(std::memory_order_acquire) -
-                                         (seq - 1U)) < 0) {
-            cpu_relax();
-            if ((++spins & 0x3FFFU) == 0U) parallel_relax_slow();
-            waited = true;
+    if (!accepted) {
+        // ParallelService::stop() 与音频线程并发：stop 已拒绝本块 submit。
+        // 先等待前一块（若已被接受）的 tail 完成，避免与 worker 同时写 tail
+        // 层；然后在音频线程同步执行本块 tail 并写 done，最后仍按正常流水线
+        // 规则交付上一块输出。下一次 process 会因 pending 走 fallback。
+        if (seq >= 2U) wait_for_done(seq - 1U, &waited);
+        if (job.tail != nullptr)
+            job.tail(job.model, job.dry, job.boundary, job.head_partial, job.out, n,
+                     job.split);
+        if (job.done != nullptr) job.done->store(job.seq, std::memory_order_release);
+        if (seq >= 2U) {
+            if (waited) wait_blocks_.fetch_add(1U, std::memory_order_relaxed);
+            rt::memcpy(out, out_[slot ^ 1U], n * sizeof(float));
+        } else {
+            rt::memset(out, 0, n * sizeof(float));
         }
+        submitted_.store(seq, std::memory_order_relaxed);
+        return;
+    }
+
+    if (seq >= 2U) {
+        wait_for_done(seq - 1U, &waited);
         if (waited) wait_blocks_.fetch_add(1U, std::memory_order_relaxed);
         rt::memcpy(out, out_[slot ^ 1U], n * sizeof(float));
     } else {
@@ -279,7 +299,7 @@ bool Engine::load_namb(const void* data, std::size_t size) noexcept {
     case NambA2Kind::full:
         if (!full_.load_weights(m.weights, m.weight_count, true)) return false;
         full_.sample_rate_ = rate;
-        full_int16_.invalidate(); // 权重已换，旧的 INT16 量化表作废
+        full_int16_.invalidate_prepared(); // 权重已换，仅作废旧量化表，保留 arena 指针
         kind_ = NambA2Kind::full;
         precision_ = Precision::f32;
         reset_pipeline();
@@ -371,9 +391,8 @@ void Engine::enter_pipeline_fallback() noexcept {
 }
 
 void Engine::process_pipeline_fallback(const float* in, float* out, std::size_t n) noexcept {
-    if (out == nullptr) return;
     if (n > max_frames_) n = max_frames_;
-    if (n == 0) return;
+    if (out == nullptr || n == 0) return;
     if (!pipeline_fallback_) enter_pipeline_fallback();
 
     // pending 队列满长 max_frames_；若异常状态（未分配）则退回单核。
@@ -399,9 +418,8 @@ void Engine::process_pipeline_fallback(const float* in, float* out, std::size_t 
 }
 
 void Engine::process(const float* in, float* out, std::size_t n) noexcept {
-    if (out == nullptr) return;
-    if (max_frames_ != 0U && n > max_frames_) n = max_frames_;
-    if (n == 0) return;
+    if (n > max_frames_) n = max_frames_;
+    if (out == nullptr || n == 0) return;
 
     const bool pending =
         pipeline_fallback_ ||

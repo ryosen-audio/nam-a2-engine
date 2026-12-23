@@ -71,6 +71,17 @@ struct ParallelJob {
 
 // 单工作线程、单生产者/单消费者队列。正常每块只有 1 个在途任务；
 // 队列留 4 个槽位吸收换链过渡期（旧链 tail 未完成、新链已 submit）。
+//
+// 并发契约：
+//   * start()/stop() 只能在控制线程调用，且与彼此、与其他控制 API 串行；
+//     但 stop() 允许与音频线程的 Engine::process() 并发（唯一允许的并发
+//     控制调用）。
+//   * stop() 先进入 Stopping：active() 立即返回 false，submit() 立即拒绝
+//     新任务并返回 false；已通过 Running 检查、正在发布或等待队列槽位的
+//     submit() 要么完成发布（成为已接受任务），要么观察到 Stopping 后放弃。
+//   * stop() 等所有已进入 submit 的调用退出后，才请求 worker 退出并 join；
+//     worker 在退出前按 FIFO 执行完所有已接受任务并写回 done，因此等待方
+//     （Engine drain / 音频线程）不会永久自旋或被持续提交拖死。
 class ParallelService {
   public:
     static constexpr std::uint32_t kQueue = 4U;
@@ -83,28 +94,35 @@ class ParallelService {
     // 控制线程：创建工作线程并尝试绑定到 core、SCHED_FIFO priority。
     // priority <= 0 表示不请求实时调度。失败不影响音频（调用方回落单核）。
     [[nodiscard]] bool start(std::uint32_t core, int priority) noexcept;
+    // 控制线程：可安全与音频线程 process 并发；停止后拒绝新任务。
     void stop() noexcept;
 
     [[nodiscard]] bool active() const noexcept {
 #if defined(NAM_A2_HELION_PARALLEL_PTHREAD)
-        return has_thread_.load(std::memory_order_relaxed);
+        return state_.load(std::memory_order_acquire) == kRunning;
 #else
         return false;
 #endif
     }
     [[nodiscard]] std::uint32_t worker_core() const noexcept { return core_; }
 
-    // 音频线程：发布 tail 任务。队列满时自旋等待（正常不会发生）。
-    void submit(const ParallelJob& job) noexcept;
+    // 音频线程：发布 tail 任务。成功发布返回 true；服务正在停止/已停止
+    // （或构建无 pthread）返回 false，绝不阻塞在已退出 worker 的队列上。
+    // 队列满时自旋等待（正常不会发生），期间若观察到 Stopping 也会放弃。
+    [[nodiscard]] bool submit(const ParallelJob& job) noexcept;
 
   private:
+    enum : std::uint32_t { kStopped = 0U, kRunning = 1U, kStopping = 2U };
+
     static void* entry(void* ctx);
     void run() noexcept;
 
     ParallelJob jobs_[kQueue]{};
     std::atomic<std::uint32_t> head_{0}; // 生产者写
     std::atomic<std::uint32_t> tail_{0}; // 消费者写
-    std::atomic<bool> stop_{false};
+    std::atomic<std::uint32_t> state_{kStopped};
+    std::atomic<std::uint32_t> active_submits_{0}; // 已进入 submit 的调用数
+    std::atomic<bool> stop_{false}; // quiesce 后请求 worker 退出
 #if defined(NAM_A2_HELION_PARALLEL_PTHREAD)
     pthread_t thread_{};
     std::atomic<bool> has_thread_{false};

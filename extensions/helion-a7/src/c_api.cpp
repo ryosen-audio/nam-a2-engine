@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// nam-a2-engine / extensions/helion-a7 —— 上游风格 C API 包装
+// nam-a2-engine / extensions/helion-a7 —— 隔离命名的 C API 包装
 //
-// 把 nam_a2::helion::Model<8/3> 包装成与官方 engines 相同的
-// nam_a2_helion_full_* / nam_a2_helion_lite_* 调用约定（调用方持有 weights/inst/state，
-// 零堆分配），这样上游 test/accuracy 的 C 测试程序可以直接对拍本后端。
+// 把 nam_a2::helion::Model<8/3> 包装成扩展自有前缀的 C API
+// （nam_a2_helion_full_* / nam_a2_helion_lite_*，自有头文件/不透明布局/版本 1）。
+// 它不声称与官方 nam_a2full_*/nam_a2lite_* 具有相同调用约定或 ABI 兼容性；
+// 调用方持有 weights/inst/state、零堆分配。上游 test/accuracy 仅通过
+// test/compat/ 的测试专用名称映射 shim 调用本 API 进行对拍。
 #include "nam_a2_helion_full.h"
 #include "nam_a2_helion_lite.h"
 

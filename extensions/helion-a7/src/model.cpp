@@ -248,13 +248,14 @@ void Model<C>::sync_ring_mirror(const Layer& dst, std::size_t n) noexcept {
 
 template <std::uint32_t C>
 void Model<C>::process(const float* in, float* out, std::size_t n) noexcept {
+    // 先截断再处理任何空指针/未加载路径：invalid 时最多写 max_frames 个零。
+    if (n > max_frames_) n = max_frames_;
     if (out == nullptr) return;
-    if (!loaded_ || in == nullptr || n == 0) {
+    if (!loaded_ || in == nullptr || n == 0U) {
         for (std::size_t i = 0; i < n; ++i)
             out[i] = 0.0F;
         return;
     }
-    if (n > max_frames_) n = max_frames_;
     process_impl(in, out, n);
 }
 
@@ -325,9 +326,9 @@ void Model<C>::process_impl(const float* in, float* out, std::size_t n) noexcept
 template <std::uint32_t C>
 void Model<C>::process_prefix(const float* in, std::size_t n, float* boundary,
                               float* head_partial, std::uint32_t split) noexcept {
-    if (!loaded_ || in == nullptr || boundary == nullptr || head_partial == nullptr) return;
-    if (n == 0) return;
     if (n > max_frames_) n = max_frames_;
+    if (!loaded_ || in == nullptr || boundary == nullptr || head_partial == nullptr) return;
+    if (n == 0U) return;
     if (split == 0U) split = 1U;
     if (split >= kLayers) split = kLayers - 1U;
 
@@ -377,13 +378,13 @@ template <std::uint32_t C>
 void Model<C>::process_tail(const float* in, std::size_t n, const float* boundary,
                             const float* head_partial, float* out,
                             std::uint32_t split) noexcept {
+    if (n > max_frames_) n = max_frames_;
     if (out == nullptr) return;
-    if (!loaded_ || in == nullptr || boundary == nullptr || head_partial == nullptr || n == 0) {
+    if (!loaded_ || in == nullptr || boundary == nullptr || head_partial == nullptr || n == 0U) {
         for (std::size_t i = 0; i < n; ++i)
             out[i] = 0.0F;
         return;
     }
-    if (n > max_frames_) n = max_frames_;
     if (split == 0U) split = 1U;
     if (split >= kLayers) split = kLayers - 1U;
 
@@ -447,13 +448,13 @@ void Model<C>::process_tail(const float* in, std::size_t n, const float* boundar
 template <std::uint32_t C>
 void Model<C>::process_split(const float* in, float* out, std::size_t n, float* boundary,
                              float* head_partial, std::uint32_t split) noexcept {
+    if (n > max_frames_) n = max_frames_;
     if (out == nullptr) return;
-    if (!loaded_ || in == nullptr || n == 0) {
+    if (!loaded_ || in == nullptr || n == 0U) {
         for (std::size_t i = 0; i < n; ++i)
             out[i] = 0.0F;
         return;
     }
-    if (n > max_frames_) n = max_frames_;
     process_prefix(in, n, boundary, head_partial, split);
     process_tail(in, n, boundary, head_partial, out, split);
 }
@@ -572,7 +573,8 @@ void FullInt16::reset() noexcept {}
 
 void FullInt16::process(const float* in, float* out, std::size_t n) noexcept {
     (void)in;
-    if (out != nullptr) rt::memset(out, 0, n * sizeof(float));
+    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
+    if (out != nullptr && n != 0U) rt::memset(out, 0, n * sizeof(float));
 }
 
 void FullInt16::process_prefix(const float* in, std::size_t n, float* boundary_out,
@@ -591,7 +593,8 @@ void FullInt16::process_tail(const float* dry, std::size_t n, const float* bound
     (void)boundary_in;
     (void)head_partial_in;
     (void)split;
-    if (out != nullptr) rt::memset(out, 0, n * sizeof(float));
+    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
+    if (out != nullptr && n != 0U) rt::memset(out, 0, n * sizeof(float));
 }
 
 void FullInt16::reset_parallel() noexcept {}

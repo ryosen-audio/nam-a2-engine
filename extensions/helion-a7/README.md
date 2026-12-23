@@ -85,27 +85,61 @@ nam_a2_helion_full_process(&inst, in, out, frames);
   `process_prefix` / `process_tail` / `process_split`。
 - `FullInt16`：`allocate`、`prepare`、`reset`、`invalidate`、`ready`、`process`、
   `process_prefix` / `process_tail`、`saturation_blocks`、`peak_ratio`。
+  `invalidate()` 清空 `ready_` 与全部 workspace 指针（`weights_`/`rings_`/
+  `block_`/`block_tail_`），之后必须重新 `allocate()` 才能 `prepare()`；
+  `Engine::load_namb()` 内部只调用私有的 `invalidate_prepared()` 作废旧量化表，
+  保留自身 arena 指针以便直接重新 `prepare()`。
 - `ParallelService` + `ParallelJob`：可选 POSIX 工作线程；没有 pthread 或
-  `-DNAM_A2_HELION_FREESTANDING` 时编译为 stub，`active()` 恒 false。
+  `-DNAM_A2_HELION_FREESTANDING=ON` 时编译为 stub，`start()` 返回 false、
+  `submit()` 返回 false、`active()` 恒 false。`submit()` 成功发布返回 true，
+  停止/未启动返回 false。
 - `Engine`：Full/Lite 自动识别、f32/int16 切档、+1 block 流水线双缓冲、
   `set_nam_parallel(service, enabled, split)` / `parallel_active()` /
-  `nam_parallel_drain()`。语义与 Helion 的 `NamA2` 一致：
-  - 开启流水线时输出 = 单核输出延迟 1 block（第一块输出静音填充）；
-  - 等长 `n == max_frames` block 走双缓冲 worker 并发路径；
-  - 若已有在途/待交付 tail 后传入 `n != max_frames`：先完整 drain 在途
-    tail，把上一块输出放入内部 `pending_out_` 环形队列，再以单核处理当前输入
-    并保持 `max_frames` 样本延迟（+1 block），不与 worker 并发访问
-    `layers_`/`head_`，也不丢上一块输出；之后直到 `reset/set_nam_parallel`
-    前保持该安全延迟路径；
-  - A2-Lite、无服务、无 pthread 自动回落单核；
-  - `set_precision(Precision::int16)` 仅 A2-Full + ARMv7 NEON 可用，失败保持原档位；
-  - `ParallelService::stop()` 会先执行完队列中已提交任务并写回 `done` 再退出，
-    避免 `nam_parallel_drain()` 永久自旋；`start(core, ...)` 拒绝超出
-    `CPU_SETSIZE`/不在当前允许掩码内的 core。
+  `nam_parallel_drain()`。流水线语义：
+  - 启用且 `parallel_active()` 为真时，连续 `n == max_frames` block 走双缓冲
+    worker 并发路径；从首次 `max_frames` block 开始，第一块输出 `max_frames`
+    个 0，之后沿连续样本时间轴（不随调用块长变化）满足
+    `out[t] = 单核同输入 out_single[t - max_frames]`，即固定 `max_frames`
+    样本（+1 个最大 block）延迟；
+  - 尚无 pending 时 `n != max_frames` 调用直接单核且不建立延迟；一旦已有在途
+    tail/待交付输出，再传入 `n != max_frames` 或 `parallel_active()` 因服务
+    停止/不可用变为 false，就进入单核 pending fallback：先 drain 已接受 tail，
+    把上一块未交付输出放入内部长度 `max_frames` 的 `pending_out_` 环形队列，
+    以单核处理当前输入并保持同一 `max_frames` 样本延迟，不与 worker 并发访问
+    `layers_`/`head_`，也不丢上一块输出；fallback 一旦进入，之后即使再传
+    `max_frames` block 也保持该路径；
+  - `reset()` / `prewarm()` / `load_namb()` / `set_precision()` /
+    `set_nam_parallel()` / `init()` 都经 `reset_pipeline()` 清空 pending 队列与
+    fallback 状态；其中 `reset()` 清空模型历史，若 service 仍 attach 且 active，
+    之后的新 `max_frames` block 恢复并行双缓冲并从静音填充重新建立延迟；
+  - `parallel_active()` 仅在已 init、已请求/attach、service 处于 Running、
+    A2-Full f32/int16 可用且**未处于 fallback** 时返回 true；
+  - A2-Lite、无服务、无 pthread/停止后自动回落单核（无额外延迟）；
+  - `set_precision(Precision::int16)` 仅 A2-Full + ARMv7 NEON 可用，失败保持原档位。
+- `ParallelService` 并发契约：
+  - `start()`/`stop()` 是控制线程调用，彼此及其他 Engine 控制方法串行；
+    **`stop()` 允许与音频线程 `Engine::process()` 并发**（唯一允许的并发控制
+    调用）；`set_nam_parallel`/`reset`/`prewarm`/`load_namb`/`set_precision`/
+    `init`/`nam_parallel_drain` 要求外部已停止调用 `process()`；
+  - `stop()` 先原子进入 Stopping：`active()` 立即为 false，`submit()` 快速
+    返回 false 拒绝新任务；已通过 Running 检查、正在发布或等待队列槽位的
+    `submit()` 要么完成发布（成为已接受任务），要么观察到 Stopping 后放弃。
+    stop 等所有已进入 submit 的调用退出（quiesce）后才请求 worker 退出并
+    join，worker 退出前按 FIFO 执行完所有已接受任务并写回 `done`；因此持续
+    提交不会拖死 `pthread_join`，等待方也不会永久自旋；
+  - `Engine::process()` 在 active 检查后遇到 stop 拒绝 `submit()` 时，会先等待
+    前一块已接受 tail 完成，再在音频线程同步执行当前 tail 并写回 `done`，
+    仍按流水线规则交付上一块输出，下一次 `process()` 进入 fallback；不丢已接受
+    任务且保持 `max_frames` 延迟；
+  - stop 后可重新 `start(core, priority)`；`start` 拒绝超出 `CPU_SETSIZE` 或
+    不在当前允许 affinity 掩码内的 core。
 - `Model::init` / `Engine::init` / `FullInt16::allocate` 失败时清空存储指针并
   回到可安全调用的空状态（`process` 输出静音、`reset/prewarm/set_precision`
-  不崩）；之后可用足够 arena 再次初始化。`FullInt16::process` 与 f32 一样
-  处理空指针并按 `max_frames` 截断 `n`。
+  不崩）；之后可用足够 arena 再次初始化。`Model::process`、`Model::process_tail`/
+  `process_split`、`FullInt16::process`/`process_tail` 以及非 ARMv7 的
+  `FullInt16` stub 都在任何空指针/未 ready 提前返回之前先执行
+  `n = min(n, max_frames)`；invalid/空输入只写最多 `max_frames` 个零，不按原始
+  `n` 越界写。
 
 ## 构建与测试
 
@@ -129,10 +163,20 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
   peak error ×4 的相对 float32 裕度，block 1/7/16/48/64/varying）；
 - 层流水线 f32：split=1/9/22 与单核延迟 1 block 逐位一致；关闭/未 attach 与
   单核逐位一致；Lite 自动回落；`process_split` 单线程逐位一致（cap=128/n=128）；
-- 流水线混合 block 安全：`process(64)` 后换 17/23/64/5/31/1/13 等 block 尺寸，
-  输出与单核参考延迟 64 样本逐位一致（无竞态、不丢上一块输出）；直接
-  `ParallelService::stop()` 后在途 tail 完成、drain 有界返回且 pending 输出可取回；
-  `start` 非法 core 被拒绝；stop 前入队任务全部执行并写回 done；
+  freestanding/无 pthread 构建验证 start 拒绝、`parallel_active` 回落单核且
+  输出与单核逐位一致（无额外延迟）；
+- 流水线混合 block 安全：连续 6 个 `max_frames` block 稳态双缓冲，再切
+  17/23/64/5/31/1/13/57/64 等小/大 block 进入 fallback，全程与单核参考保持
+  `max_frames` 样本延迟逐位一致；fallback 后重新 `set_nam_parallel` 恢复双缓冲，
+  `reset()` 清除 fallback 并恢复并行路径；直接 `ParallelService::stop()` 后
+  在途 tail 完成、drain 有界返回、`parallel_active` 回退且 pending 输出可取回；
+  `ParallelService` 并发 stop：音频线程持续 submit 时 stop 有界返回、已接受
+  任务全部执行并写回 done、stop 后拒绝新 submit、重新 start 可恢复；音频线程
+  运行 `Engine::process` 中并发 stop 输出仍保持 `max_frames` 延迟；
+- 截断/边界 guard：`Model::process`/`process_tail` 与 `FullInt16` stub/ARM 路径用
+  “恰好 max_frames 输出区 + 紧邻 guard”验证 `n > max_frames`、空输入、未加载/
+  未 ready、空输出、未初始化 `max_frames=0`、allocate 失败都只写最多
+  `max_frames` 个零且不越界；
 - 生命周期失败安全：`Model`/`Engine` 正常 init/load 后以小 arena 重初始化失败，
   `process/reset/prewarm` 安全输出静音且不崩，再以有效 arena 初始化恢复正常；
 - 隔离 C API 冒烟：`nam_a2_helion_full_*` / `nam_a2_helion_lite_*` 权重校验、
@@ -140,7 +184,8 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
 - INT16（仅 ARMv7 NEON）：与 FP32 峰值误差 ≤0.001 FS、常规信号无削顶、
   f32→int16→f32 往返逐位一致、INT16 流水线 split=1/9/22 逐位一致、过载削顶
   统计与清零、Lite 拒绝切档；`FullInt16::process` 的 `n>max_frames` 截断/guard、
-  空 in/out、未 ready 零填充与 allocate 失败安全；非 NEON 构建验证拒绝切档；
+  空 in/out、未 ready 只写 cap 个零、`invalidate()` 清指针并需重新 allocate/
+  prepare、allocate 失败安全；非 NEON 构建验证 stub 截断与拒绝切档；
 - `nam_a2_helion_accuracy` 是上游 `test/accuracy/accuracy.c` 经
   `test/compat` 名称映射 shim 与本后端的编译接线（默认只构建、不注册 CTest；
   完整 20 captures × 1..64 block 的 `check-all` 在本机 x86 标量路径上非常慢，
@@ -170,13 +215,16 @@ qemu-arm -cpu cortex-a7 ./build-helion-arm/extensions/helion-a7/nam_a2_helion_te
 
 也可用 `extensions/helion-a7/test/run-armv7-qemu.sh` 一键完成交叉构建与 QEMU
 验证（需要上述环境变量或默认路径存在；约 2–3 分钟）：NEON 与
-`-DNAM_A2_HELION_SCALAR=1` 两个构建都运行**完整自检断言**，随后导出 golden
+`-DCMAKE_CXX_FLAGS=-DNAM_A2_HELION_SCALAR=1`（脚本内部配置）两个构建都运行**完整自检断言**，随后导出 golden
 输入输出做严格比较——检查文件长度一致/非空/有限值，要求 NEON vs scalar、
 NEON vs golden、scalar vs golden 均满足 `max_abs <= 1e-5` 且 `ESR <= -120 dB`
 （Full NEON vs scalar 并非逐位；Lite 实测逐位但仍按同一阈值断言），任一失败
 Python 以非零退出，脚本不会打印 PASS。
 
-并发回归可用 TSAN 单独跑（无需改默认构建）：
+并发回归可用 TSAN 单独跑（无需改默认构建）；`--pipeline-mixed` 覆盖
+ParallelService 音频线程 submit/stop 并发、连续多个 `max_frames` 稳态双缓冲、
+切小/大 block fallback、fallback 后 re-`set_nam_parallel` 恢复、`reset` 清 fallback
+以及音频线程运行中 `Engine::process` 并发 `stop()`：
 
 ```sh
 cmake -S . -B build-helion-tsan -G Ninja -DNAM_A2_HELION_A7=ON \
@@ -186,13 +234,22 @@ cmake --build build-helion-tsan --target nam_a2_helion_tests
 TSAN_OPTIONS=halt_on_error=1 ./build-helion-tsan/extensions/helion-a7/nam_a2_helion_tests --pipeline-mixed
 ```
 
+freestanding 独立构建（无 pthread，不链接 `Threads::Threads`）默认 ctest 也应全绿：
+
+```sh
+cmake -S . -B build-helion-fs -G Ninja -DNAM_A2_HELION_A7=ON \
+  -DNAM_A2_HELION_FREESTANDING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-helion-fs
+ctest --test-dir build-helion-fs --output-on-failure
+```
+
 ### 标量 / NEON 等价性
 
 NEON 路径与标量路径共用同一份 `A2Weights` 打包、环形布局与 head/residual
 顺序，逐层累加顺序也保持一致的 `k -> j -> i`（NEON 手写内核中 Full 4 帧 ×
 8 输出共用权重，Lite 8 帧复用权重；INT16 后端仅在 NEON 路径存在）。验证方式：
 
-1. ARMv7 上分别构建普通版与 `-DNAM_A2_HELION_SCALAR=1`（禁用 `NAM_A2_HELION_NEON`，
+1. ARMv7 上分别构建普通版与标量参考版（通过 `-DCMAKE_CXX_FLAGS=-DNAM_A2_HELION_SCALAR=1` 定义预处理宏，禁用 `NAM_A2_HELION_NEON`，
    走 `layer_scalar`/`head_scalar`），用
    `nam_a2_helion_tests --emit weights/a2full.namb test/golden_input.raw out.raw 64`
    导出同一输入输出，比较两者与官方 golden 的 ESR / max abs。
@@ -215,9 +272,23 @@ cmake --build build-helion
 ctest --test-dir build-helion -R helion_a7 --output-on-failure
 ```
 
-扩展只新增 `extensions/helion-a7/`、根 `CMakeLists.txt` 末尾一个 `OFF` 选项块、
-`NOTICE` 一段与根 `LICENSE` 无关的说明；上游官方目录零改动。
-`-DNAM_A2_HELION_FREESTANDING=ON` 时扩展关闭 POSIX/pthread 服务且不链接
-`Threads::Threads`（线程 stub、流水线回落单核）。若上游修改了
-`test/accuracy/accuracy.c` / `reference/a2_reference.c` 的接口，只需同步
-`extensions/helion-a7/CMakeLists.txt` 的测试源路径；官方内核不需要重写。
+扩展只新增 `extensions/helion-a7/`、根 `CMakeLists.txt` 末尾（官方 targets
+之后）一个默认 `OFF` 的 `NAM_A2_HELION_A7` 选项块、`NOTICE` 一段与根
+`LICENSE` 无关的说明；上游官方目录零改动。
+
+### CMake 选项位置与口径
+
+- 根 `CMakeLists.txt` 末尾（官方 `nam_a2_engine`/`nam_a2_namb`/`nam_a2_nam_core`
+  targets 之后）：`NAM_A2_HELION_A7`（默认 `OFF`）。
+- `extensions/helion-a7/CMakeLists.txt` 顶部（在任何 target/链接规则之前）：
+  - `NAM_A2_HELION_A7_TESTS`（默认 `ON`）
+  - `NAM_A2_HELION_A7_FULL_ACCURACY_TEST`（默认 `OFF`）
+  - `NAM_A2_HELION_FREESTANDING`（默认 `OFF`）：定义
+    `NAM_A2_HELION_FREESTANDING=1`、关闭 POSIX/pthread 服务且不查找/链接
+    `Threads::Threads`（线程 stub、流水线回落单核）。
+- `NAM_A2_HELION_SCALAR` 不是 CMake 选项，而是预处理宏，需通过
+  `-DCMAKE_CXX_FLAGS="-DNAM_A2_HELION_SCALAR=1"`（C/C++ 同值）传入；
+  `run-armv7-qemu.sh` 内部即以此方式配置标量参考构建。
+
+若上游修改了 `test/accuracy/accuracy.c` / `reference/a2_reference.c` 的接口，
+只需同步 `extensions/helion-a7/CMakeLists.txt` 的测试源路径；官方内核不需要重写。

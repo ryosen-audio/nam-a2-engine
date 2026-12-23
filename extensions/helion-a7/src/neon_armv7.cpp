@@ -979,12 +979,12 @@ void FullInt16::fill_block(const float* in, std::size_t n, float* block_buf) noe
 
 void FullInt16::process(const float* in, float* out, std::size_t n) noexcept {
     constexpr auto channels = kFullChannels;
+    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
     if (out == nullptr) return;
-    if (!ready_ || in == nullptr || n == 0) {
-        rt::memset(out, 0, n * sizeof(float));
+    if (!ready_ || in == nullptr || n == 0U) {
+        if (n != 0U) rt::memset(out, 0, n * sizeof(float));
         return;
     }
-    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
     const auto vector_frames = n & ~std::size_t{3};
     std::uint32_t clipped_layers = 0;
     float clip_ratio = 0.0F;
@@ -1002,10 +1002,10 @@ void FullInt16::process(const float* in, float* out, std::size_t n) noexcept {
 
 void FullInt16::process_prefix(const float* in, std::size_t n, float* boundary_out,
                                     float* head_partial_out, std::uint32_t split) noexcept {
+    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
     if (!ready_ || in == nullptr || boundary_out == nullptr || head_partial_out == nullptr)
         return;
     if (n == 0U) return;
-    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
     if (split == 0U) split = 1U;
     if (split >= kNumLayers) split = kNumLayers - 1U;
 
@@ -1035,16 +1035,13 @@ void FullInt16::process_tail(const float* dry, std::size_t n, const float* bound
                                   const float* head_partial_in, float* out,
                                   std::uint32_t split) noexcept {
     constexpr auto channels = kFullChannels;
-    if (!ready_) {
-        if (out != nullptr) rt::memset(out, 0, n * sizeof(float));
-        return;
-    }
-    if (out == nullptr) return;
-    if (dry == nullptr || boundary_in == nullptr || head_partial_in == nullptr || n == 0U) {
-        rt::memset(out, 0, n * sizeof(float));
-        return;
-    }
     if (n > fp32_.max_frames_) n = fp32_.max_frames_;
+    if (out == nullptr) return;
+    if (!ready_ || dry == nullptr || boundary_in == nullptr || head_partial_in == nullptr ||
+        n == 0U) {
+        if (n != 0U) rt::memset(out, 0, n * sizeof(float));
+        return;
+    }
     if (split == 0U) split = 1U;
     if (split >= kNumLayers) split = kNumLayers - 1U;
 

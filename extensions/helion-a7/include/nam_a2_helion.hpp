@@ -236,14 +236,23 @@ class FullInt16 {
     [[nodiscard]] bool allocate(std::span<std::byte> arena) noexcept;
 
     // 用内置满幅探针扫描 FP32 层峰值并量化权重（控制线程，约 0.21 s）。
-    // 完成后模型权重即被固化成 INT16；换 .namb 后必须 invalidate()。
+    // 完成后模型权重即被固化成 INT16；换 .namb 后需重新 prepare()。
     [[nodiscard]] bool prepare() noexcept;
 
     // 重新对齐共享层写指针、清空 INT16 历史并 prewarm（约 0.08 s）。
     // 进入 int16 档、reset()、以及每次 prepare() 之后都要调用。
     void reset() noexcept;
 
-    void invalidate() noexcept { ready_ = false; }
+    // 清空已准备状态与全部 workspace 指针（对象回到未分配状态）；之后必须
+    // 重新 allocate() 才能 prepare()/process()。Engine 内部换权重只需
+    // invalidate_prepared()（保留其 arena 指针）。
+    void invalidate() noexcept {
+        ready_ = false;
+        weights_ = nullptr;
+        rings_ = nullptr;
+        block_ = nullptr;
+        block_tail_ = nullptr;
+    }
     [[nodiscard]] bool ready() const noexcept { return ready_; }
 
     void process(const float* in, float* out, std::size_t n) noexcept;
@@ -277,6 +286,9 @@ class FullInt16 {
 
   private:
     friend class Engine;
+
+    // 仅作废旧量化表，不清 workspace 指针（由 allocate 分配、Engine 持有）。
+    void invalidate_prepared() noexcept { ready_ = false; }
 
     [[nodiscard]] std::size_t block_stride() const noexcept;
     bool allocate_workspace(detail::Workspace& ws) noexcept;
@@ -348,8 +360,14 @@ class Engine {
     // ---- 层流水线（A2-Full 的 f32 / int16 档；控制线程调用）----
     // service 由调用方创建并持有；enabled=false 时立即排空在途 tail 并回到单核。
     // A2-Full 的 f32 与 int16 混合精度都会走流水线；Lite 自动回落单核。
+    // 并发契约：除 ParallelService::stop() 外，所有 Engine 控制方法
+    // (set_nam_parallel/reset/prewarm/load_namb/set_precision/init/drain) 都
+    // 要求外部已停止调用 process；process 可与 ParallelService::stop() 并发。
     void set_nam_parallel(ParallelService* service, bool enabled,
                           std::uint32_t split_layer) noexcept;
+    // 返回当前是否实际处于并行双缓冲路径；service 未运行、Lite、非 Full 或
+    // 已进入单核 pending fallback 时返回 false（fallback 由 reset/set_nam_parallel
+    // 等 reset_pipeline() 调用清除）。
     [[nodiscard]] bool parallel_active() const noexcept;
     // 音频线程曾经等待过 tail 完成的 block 数（用于验收；正常应接近 0）。
     [[nodiscard]] std::uint32_t parallel_wait_blocks() const noexcept {
@@ -378,6 +396,7 @@ class Engine {
     void process_pipeline_fallback(const float* in, float* out, std::size_t n) noexcept;
     void enter_pipeline_fallback() noexcept;
     void reset_pipeline() noexcept;
+    void wait_for_done(std::uint32_t target, bool* waited) noexcept;
 
     static constexpr std::uint32_t kPipelineChannels = kFullChannels;
     ParallelService* service_{nullptr};
