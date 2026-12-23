@@ -1,8 +1,12 @@
-/*
- * nam_a2_helion_geometry.h — C 头文件里的 A2 环形几何/状态尺寸宏。
+/* SPDX-License-Identifier: MPL-2.0
  *
- * 与 src/nam_a2_helion_detail.hpp 的 ring_cols / ring_stride / A2Weights
- * 保持逐项一致；c_api.cpp 用 static_assert 校验宏值与 C++ arena_bytes 相等。
+ * nam-a2_helion_geometry.h — C 头文件里的 A2 环形几何/状态尺寸宏。
+ *
+ * Geometry follows the Helion-derived extension layout (not the upstream
+ * nam-a2-engine engine struct layout; upstream API style is MIT, Copyright
+ * (c) 2026 TONE3000). 与 src/nam_a2_helion_detail.hpp 的 ring_cols /
+ * ring_stride / A2Weights 保持逐项一致；c_api.cpp 用 static_assert 校验宏值
+ * 与 C++ arena_bytes 相等。
  */
 #ifndef NAM_A2HELION_GEOMETRY_H
 #define NAM_A2HELION_GEOMETRY_H

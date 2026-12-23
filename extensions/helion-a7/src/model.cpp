@@ -46,14 +46,33 @@ bool Model<C>::init(std::span<std::byte> arena, std::uint32_t max_frames) noexce
 }
 
 template <std::uint32_t C>
+void Model<C>::clear_storage() noexcept {
+    weights_ = nullptr;
+    head_ = nullptr;
+    ring_base_ = nullptr;
+    ring_total_ = 0;
+    head_w_ = nullptr;
+    head_bias_ = 0.0F;
+    head_scale_ = 1.0F;
+    loaded_ = false;
+    for (Layer& L : layers_)
+        L.ring = nullptr;
+}
+
+template <std::uint32_t C>
 bool Model<C>::init_workspace(Workspace& ws, std::uint32_t max_frames) noexcept {
     if (max_frames == 0U) max_frames = 1U;
     if (max_frames > kMaxFrames) max_frames = kMaxFrames;
     max_frames_ = max_frames;
+    // 先把旧存储指针清空：重初始化失败时不能留下 loaded_=true + 空指针。
+    clear_storage();
 
     using Packed = A2Weights<C>;
     weights_ = ws.alloc_aligned<float>(Packed::kPackedWeights);
-    if (weights_ == nullptr) return false;
+    if (weights_ == nullptr) {
+        clear_storage();
+        return false;
+    }
 
     std::size_t ring_total = 0;
     for (std::uint32_t l = 0; l < kLayers; ++l) {
@@ -68,7 +87,10 @@ bool Model<C>::init_workspace(Workspace& ws, std::uint32_t max_frames) noexcept 
     }
 
     ring_base_ = ws.alloc_aligned<float>(ring_total);
-    if (ring_base_ == nullptr) return false;
+    if (ring_base_ == nullptr) {
+        clear_storage();
+        return false;
+    }
     ring_total_ = ring_total;
     float* p = ring_base_;
     for (std::uint32_t l = 0; l < kLayers; ++l) {
@@ -77,7 +99,10 @@ bool Model<C>::init_workspace(Workspace& ws, std::uint32_t max_frames) noexcept 
     }
 
     head_ = ws.alloc_aligned<float>(static_cast<std::size_t>(C) * head_stride());
-    if (head_ == nullptr) return false;
+    if (head_ == nullptr) {
+        clear_storage();
+        return false;
+    }
 
     std::uint32_t off = C;
     for (Layer& L : layers_) {
@@ -183,6 +208,7 @@ template <std::uint32_t C> void Model<C>::reset() noexcept {
 }
 
 template <std::uint32_t C> void Model<C>::prewarm() noexcept {
+    if (!loaded_ || weights_ == nullptr || ring_base_ == nullptr || head_ == nullptr) return;
     float zeros[kMaxFrames]{};
     float out[kMaxFrames];
     std::uint32_t done = 0;
@@ -532,6 +558,11 @@ bool FullInt16::allocate(std::span<std::byte> arena) noexcept {
 
 bool FullInt16::allocate_workspace(Workspace& ws) noexcept {
     (void)ws;
+    ready_ = false;
+    weights_ = nullptr;
+    rings_ = nullptr;
+    block_ = nullptr;
+    block_tail_ = nullptr;
     return false;
 }
 

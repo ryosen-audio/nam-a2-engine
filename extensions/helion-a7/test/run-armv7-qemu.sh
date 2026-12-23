@@ -1,6 +1,13 @@
 #!/bin/sh
-# Build the helion-a7 extension for ARMv7 Cortex-A7 NEON and run the tests
-# under qemu-arm, including a scalar-path vs NEON-path output comparison.
+# SPDX-License-Identifier: MPL-2.0
+#
+# nam-a2-engine / extensions/helion-a7 — ARMv7 Cortex-A7 NEON QEMU test runner.
+#
+# Builds the extension for ARMv7 NEON and for the scalar reference path
+# (-DNAM_A2_HELION_SCALAR=1), runs the FULL self-test suite under qemu-arm in
+# both builds, then emits golden-input outputs and checks length + explicit
+# numeric thresholds (Full NEON vs scalar is not bitwise; Lite happened to be
+# bitwise but is held to the same threshold). Any failed check exits non-zero.
 #
 # Environment overrides:
 #   HELION_BR_SYSROOT  ARMv7 musl sysroot (default: Helion Buildroot path)
@@ -48,6 +55,9 @@ $QEMU "$BUILD_ROOT/neon/extensions/helion-a7/nam_a2_helion_tests"
 
 echo "== ARMv7 scalar build (-DNAM_A2_HELION_SCALAR=1) =="
 configure_and_build "$BUILD_ROOT/scalar" "-DNAM_A2_HELION_SCALAR=1"
+echo "== ARMv7 scalar tests (qemu-arm) =="
+# shellcheck disable=SC2086
+$QEMU "$BUILD_ROOT/scalar/extensions/helion-a7/nam_a2_helion_tests"
 
 # shellcheck disable=SC2086
 $QEMU "$BUILD_ROOT/neon/extensions/helion-a7/nam_a2_helion_tests" \
@@ -63,27 +73,67 @@ $QEMU "$BUILD_ROOT/scalar/extensions/helion-a7/nam_a2_helion_tests" \
     --emit "$ROOT/weights/a2lite.namb" "$ROOT/test/golden_input.raw" "$BUILD_ROOT/scalar_lite.raw" 64
 
 python3 - "$BUILD_ROOT" "$ROOT" <<'PY'
-import math, struct, sys
+import math
+import struct
+import sys
+
 base, root = sys.argv[1], sys.argv[2]
-def rd(p):
-    b = open(p, 'rb').read()
-    return struct.unpack('<%df' % (len(b) // 4), b)
-def metric(x, ref):
-    err = sum((a - b) ** 2 for a, b in zip(x, ref))
-    sig = sum(b * b for b in ref)
-    mx = max(abs(a - b) for a, b in zip(x, ref))
-    return mx, 10.0 * math.log10((err + 1e-300) / (sig + 1e-300))
-for model, golden in [('full', 'test/golden_a2full_output.raw'),
-                      ('lite', 'test/golden_a2lite_output.raw')]:
-    neon = rd(f'{base}/neon_{model}.raw')
-    scalar = rd(f'{base}/scalar_{model}.raw')
-    gold = rd(f'{root}/{golden}')
-    mx, esr = metric(neon, scalar)
-    print(f'{model}: NEON vs scalar max_abs={mx:.3e} ESR={esr:.1f} dB bitwise={neon == scalar}')
-    mx, esr = metric(neon, gold)
-    print(f'{model}: NEON vs golden   max_abs={mx:.3e} ESR={esr:.1f} dB')
-    mx, esr = metric(scalar, gold)
-    print(f'{model}: scalar vs golden max_abs={mx:.3e} ESR={esr:.1f} dB')
+MAX_ABS_TOL = 1e-5   # Full NEON vs scalar observed 3.6e-7; golden <= 2.4e-7
+MIN_ESR_DB = -120.0  # observed <= -133 dB
+failures = []
+
+
+def read_f32(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) == 0 or len(data) % 4 != 0:
+        sys.exit(f"FAIL: {path}: length {len(data)} is not a non-empty float32 stream")
+    return struct.unpack("<%df" % (len(data) // 4), data)
+
+
+def metric(got, ref):
+    if len(got) != len(ref):
+        sys.exit(f"FAIL: length mismatch: {len(got)} vs {len(ref)}")
+    err = 0.0
+    sig = 0.0
+    max_abs = 0.0
+    for a, b in zip(got, ref):
+        if not (math.isfinite(a) and math.isfinite(b)):
+            sys.exit("FAIL: non-finite sample in comparison")
+        d = a - b
+        err += d * d
+        sig += b * b
+        if abs(d) > max_abs:
+            max_abs = abs(d)
+    esr = 10.0 * math.log10((err + 1e-300) / (sig + 1e-300))
+    return max_abs, esr
+
+
+def require(label, got, ref):
+    max_abs, esr = metric(got, ref)
+    ok = math.isfinite(max_abs) and math.isfinite(esr) and max_abs <= MAX_ABS_TOL and esr <= MIN_ESR_DB
+    print(f"{label}: max_abs={max_abs:.3e} ESR={esr:.1f} dB -> {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        failures.append(label)
+
+
+for model, golden_rel in (("full", "test/golden_a2full_output.raw"),
+                          ("lite", "test/golden_a2lite_output.raw")):
+    neon = read_f32(f"{base}/neon_{model}.raw")
+    scalar = read_f32(f"{base}/scalar_{model}.raw")
+    gold = read_f32(f"{root}/{golden_rel}")
+    if not (len(neon) == len(scalar) == len(gold)):
+        sys.exit(f"FAIL: {model}: length mismatch neon={len(neon)} scalar={len(scalar)} gold={len(gold)}")
+    print(f"{model}: NEON vs scalar bitwise={neon == scalar}")
+    require(f"{model} NEON vs scalar", neon, scalar)
+    require(f"{model} NEON vs golden", neon, gold)
+    require(f"{model} scalar vs golden", scalar, gold)
+
+if failures:
+    print("FAIL: " + ", ".join(failures), file=sys.stderr)
+    sys.exit(1)
+print("python compare: PASS (length checked; max_abs <= %.0e, ESR <= %.1f dB)" %
+      (MAX_ABS_TOL, MIN_ESR_DB))
 PY
 
 echo "run-armv7-qemu: PASS"

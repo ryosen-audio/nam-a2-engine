@@ -1,17 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+#
 # extensions/helion-a7 —— Helion NAM A2 优化扩展（独立后端）
 #
 # 由根 CMakeLists.txt 的 NAM_A2_HELION_A7=ON 引入；也被下游（Helion）通过
 # add_subdirectory 直接引入。不替换任何官方 engines/* 目标，官方 API 不变。
+# 扩展 C API 使用隔离的 nam_a2_helion_* 命名/头文件，不冒充官方 ABI；
+# API 风格参考上游 nam-a2-engine（MIT, Copyright (c) 2026 TONE3000）。
 #
 # 目标：
-#   nam_a2_helion_a7  C++20 后端 + 上游风格 C API（静态库）
+#   nam_a2_helion_a7  C++20 后端 + 隔离 C API（静态库）
 #   nam_a2::helion_a7 别名
-#   nam_a2_helion_accuracy   上游 test/accuracy 对拍程序（C API）
+#   nam_a2_helion_accuracy   上游 test/accuracy 经 test/compat 名称映射对拍
 #   nam_a2_helion_tests      golden / 流水线 / INT16 / 标量-NEON 等价测试
 
 option(NAM_A2_HELION_A7_TESTS "Build helion-a7 tests" ON)
 option(NAM_A2_HELION_A7_FULL_ACCURACY_TEST
     "Register the full upstream accuracy check-all as a CTest (very slow)" OFF)
+option(NAM_A2_HELION_FREESTANDING
+    "Disable POSIX pthread service / link without Threads for freestanding builds" OFF)
 
 set(HELION_A7_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
@@ -50,7 +56,11 @@ if(NOT TARGET nam_a2_namb)
 endif()
 target_link_libraries(nam_a2_helion_a7 PUBLIC nam_a2_namb)
 
-if(UNIX AND NOT CMAKE_CROSSCOMPILING)
+if(NAM_A2_HELION_FREESTANDING)
+    target_compile_definitions(nam_a2_helion_a7 PUBLIC NAM_A2_HELION_FREESTANDING=1)
+endif()
+
+if(UNIX AND NOT CMAKE_CROSSCOMPILING AND NOT NAM_A2_HELION_FREESTANDING)
     find_package(Threads REQUIRED)
     target_link_libraries(nam_a2_helion_a7 PUBLIC Threads::Threads)
 endif()
@@ -58,12 +68,14 @@ endif()
 add_library(nam_a2::helion_a7 ALIAS nam_a2_helion_a7)
 
 if(NAM_A2_HELION_A7_TESTS)
-    # 上游 test/accuracy 的 C 对拍程序 + 我们的命名空间/头文件。
+    # 上游 test/accuracy 的 C 对拍程序：通过 test/compat 的名称映射 shim
+    # 编译到隔离的 nam_a2_helion_* 扩展 API（不修改上游 accuracy.c）。
     add_executable(nam_a2_helion_accuracy
         "${HELION_A7_ROOT}/test/accuracy/accuracy.c"
         "${HELION_A7_ROOT}/test/accuracy/a2_reference_f32.c"
         "${HELION_A7_ROOT}/reference/a2_reference.c")
     target_include_directories(nam_a2_helion_accuracy PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/compat"
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${HELION_A7_ROOT}/test/accuracy"
         "${HELION_A7_ROOT}/reference"

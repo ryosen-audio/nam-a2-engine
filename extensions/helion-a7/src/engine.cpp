@@ -26,23 +26,71 @@ std::size_t Engine::arena_bytes(std::uint32_t max_frames) noexcept {
     const std::size_t hp = std::max<std::size_t>(
         kFullChannels * n,
         kLiteChannels * (static_cast<std::size_t>(kHeadKernel) - 1U + n));
-    // 两个 slot 的 boundary/head_partial/dry/out，加上 8 次 arena 对齐余量。
-    const std::size_t pipe = 2U * kFullChannels * n + 2U * hp + 2U * n + 2U * n;
-    const std::size_t pipe_bytes = pipe * sizeof(float) + 8U * 32U;
+    // 两个 slot 的 boundary/head_partial/dry/out + 单核 fallback 的 pending 队列，
+    // 加上 9 次 arena 对齐余量。
+    const std::size_t pipe = 2U * kFullChannels * n + 2U * hp + 2U * n + 2U * n + n;
+    const std::size_t pipe_bytes = pipe * sizeof(float) + 9U * 32U;
 
     const std::size_t int16 = FullInt16::available() ? FullInt16::arena_bytes(max_frames) : 0U;
     return Full::arena_bytes(max_frames) + int16 + Lite::arena_bytes(max_frames) + pipe_bytes;
 }
 
 bool Engine::init(std::span<std::byte> arena, std::uint32_t max_frames) noexcept {
+    if (inited_) nam_parallel_drain();
     if (max_frames == 0U) max_frames = 1U;
     if (max_frames > kMaxFrames) max_frames = kMaxFrames;
     max_frames_ = max_frames;
+
+    // 失败时把对象留在安全的空状态（inited_=false），不保留半初始化后端。
+    inited_ = false;
+    kind_ = NambA2Kind::none;
+    precision_ = Precision::f32;
+    parallel_ = false;
+    service_ = nullptr;
+    split_layer_ = 9U;
+    full_.clear_storage();
+    lite_.clear_storage();
+    full_int16_.invalidate();
+    for (std::uint32_t i = 0; i < 2U; ++i) {
+        boundary_[i] = nullptr;
+        head_partial_[i] = nullptr;
+        dry_[i] = nullptr;
+        out_[i] = nullptr;
+    }
+    pending_out_ = nullptr;
+    pending_head_ = 0;
+    pending_count_ = 0;
+    pipeline_fallback_ = false;
+    reset_pipeline();
+
+    const auto fail = [this]() noexcept {
+        full_.clear_storage();
+        lite_.clear_storage();
+        full_int16_.invalidate();
+        for (std::uint32_t i = 0; i < 2U; ++i) {
+            boundary_[i] = nullptr;
+            head_partial_[i] = nullptr;
+            dry_[i] = nullptr;
+            out_[i] = nullptr;
+        }
+        pending_out_ = nullptr;
+        pending_head_ = 0;
+        pending_count_ = 0;
+        pipeline_fallback_ = false;
+        inited_ = false;
+        kind_ = NambA2Kind::none;
+        precision_ = Precision::f32;
+        parallel_ = false;
+        service_ = nullptr;
+        reset_pipeline();
+        return false;
+    };
+
     Workspace ws(arena);
-    if (!full_.init_workspace(ws, max_frames)) return false;
+    if (!full_.init_workspace(ws, max_frames)) return fail();
     // INT16 状态区在 init 时一次划出；不可用的平台（非 ARMv7 NEON）不占内存。
-    if (FullInt16::available() && !full_int16_.allocate_workspace(ws)) return false;
-    if (!lite_.init_workspace(ws, max_frames)) return false;
+    if (FullInt16::available() && !full_int16_.allocate_workspace(ws)) return fail();
+    if (!lite_.init_workspace(ws, max_frames)) return fail();
 
     const std::size_t hp = std::max<std::size_t>(
         kFullChannels * max_frames_,
@@ -54,8 +102,10 @@ bool Engine::init(std::span<std::byte> arena, std::uint32_t max_frames) noexcept
         out_[i] = ws.alloc_aligned<float>(max_frames_);
         if (boundary_[i] == nullptr || head_partial_[i] == nullptr || dry_[i] == nullptr ||
             out_[i] == nullptr)
-            return false;
+            return fail();
     }
+    pending_out_ = ws.alloc_aligned<float>(max_frames_);
+    if (pending_out_ == nullptr) return fail();
 
     kind_ = NambA2Kind::none;
     precision_ = Precision::f32;
@@ -70,16 +120,21 @@ void Engine::reset_pipeline() noexcept {
     submitted_.store(0U, std::memory_order_relaxed);
     done_seq_.store(0U, std::memory_order_release);
     wait_blocks_.store(0U, std::memory_order_relaxed);
+    pipeline_fallback_ = false;
+    pending_head_ = 0;
+    pending_count_ = 0;
     // INT16 的 prefix/tail 削顶统计同样以 block 配对，清空相位后重新计数。
     full_int16_.reset_parallel();
     for (std::uint32_t i = 0; i < 2U; ++i) {
         if (out_[i] != nullptr) rt::memset(out_[i], 0, max_frames_ * sizeof(float));
         if (dry_[i] != nullptr) rt::memset(dry_[i], 0, max_frames_ * sizeof(float));
     }
+    if (pending_out_ != nullptr)
+        rt::memset(pending_out_, 0, max_frames_ * sizeof(float));
 }
 
 void Engine::nam_parallel_drain() noexcept {
-    if (!parallel_ || service_ == nullptr) return;
+    if (service_ == nullptr) return;
     std::uint32_t spins = 0;
     while (static_cast<std::int32_t>(done_seq_.load(std::memory_order_acquire) -
                                      submitted_.load(std::memory_order_relaxed)) < 0) {
@@ -277,12 +332,7 @@ void Engine::prewarm() noexcept {
     reset_pipeline();
 }
 
-void Engine::process(const float* in, float* out, std::size_t n) noexcept {
-    if (out == nullptr) return;
-    if (parallel_active() && n == max_frames_) {
-        process_parallel(in, out, n);
-        return;
-    }
+void Engine::process_single_core(const float* in, float* out, std::size_t n) noexcept {
     switch (kind_) {
     case NambA2Kind::full:
         if (precision_ == Precision::int16)
@@ -294,10 +344,92 @@ void Engine::process(const float* in, float* out, std::size_t n) noexcept {
         lite_.process(in, out, n);
         break;
     default:
-        for (std::size_t i = 0; i < n; ++i)
-            out[i] = 0.0F;
+        if (out != nullptr)
+            for (std::size_t i = 0; i < n; ++i)
+                out[i] = 0.0F;
         break;
     }
+}
+
+void Engine::enter_pipeline_fallback() noexcept {
+    if (pipeline_fallback_) return;
+    // 先等在途 tail 完成；之后 worker 不再访问本模型的 layers_/head_。
+    nam_parallel_drain();
+    const std::uint32_t last = submitted_.load(std::memory_order_relaxed);
+    pending_head_ = 0;
+    pending_count_ = 0;
+    if (last != 0U && pending_out_ != nullptr && max_frames_ != 0U) {
+        const std::uint32_t slot = last & 1U;
+        if (out_[slot] != nullptr) {
+            rt::memcpy(pending_out_, out_[slot], max_frames_ * sizeof(float));
+            pending_count_ = max_frames_;
+        }
+    }
+    submitted_.store(0U, std::memory_order_relaxed);
+    done_seq_.store(0U, std::memory_order_release);
+    pipeline_fallback_ = true;
+}
+
+void Engine::process_pipeline_fallback(const float* in, float* out, std::size_t n) noexcept {
+    if (out == nullptr) return;
+    if (n > max_frames_) n = max_frames_;
+    if (n == 0) return;
+    if (!pipeline_fallback_) enter_pipeline_fallback();
+
+    // pending 队列满长 max_frames_；若异常状态（未分配）则退回单核。
+    float* const scratch = dry_[0];
+    if (scratch == nullptr || pending_out_ == nullptr || pending_count_ != max_frames_ ||
+        max_frames_ == 0U) {
+        process_single_core(in, out, n);
+        return;
+    }
+
+    // 先处理当前输入到 scratch：即使 in/out 别名，也不会在读完输入前覆盖 out。
+    process_single_core(in, scratch, n);
+
+    const std::uint32_t cap = max_frames_;
+    const std::uint32_t old_head = pending_head_;
+    const auto m = static_cast<std::uint32_t>(n);
+    for (std::uint32_t i = 0; i < m; ++i) {
+        const std::uint32_t idx = (old_head + i) % cap;
+        out[i] = pending_out_[idx];
+        pending_out_[idx] = scratch[i];
+    }
+    pending_head_ = (old_head + m) % cap;
+}
+
+void Engine::process(const float* in, float* out, std::size_t n) noexcept {
+    if (out == nullptr) return;
+    if (max_frames_ != 0U && n > max_frames_) n = max_frames_;
+    if (n == 0) return;
+
+    const bool pending =
+        pipeline_fallback_ ||
+        submitted_.load(std::memory_order_acquire) != 0U;
+
+    if (in == nullptr) {
+        if (pending) process_pipeline_fallback(in, out, n);
+        else process_single_core(in, out, n);
+        return;
+    }
+
+    if (pending) {
+        // 正常等长块且流水线仍可用 → 双缓冲并发路径；否则（换 block 大小、
+        // service 已停止等）先 drain 再走单核延迟 fallback，避免与 worker
+        // 同时访问 layers_/head_，同时把上一块输出交还给调用方。
+        if (!pipeline_fallback_ && n == max_frames_ && parallel_active()) {
+            process_parallel(in, out, n);
+            return;
+        }
+        process_pipeline_fallback(in, out, n);
+        return;
+    }
+
+    if (parallel_active() && n == max_frames_) {
+        process_parallel(in, out, n);
+        return;
+    }
+    process_single_core(in, out, n);
 }
 
 std::uint32_t Engine::channels() const noexcept {

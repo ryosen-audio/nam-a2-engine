@@ -732,12 +732,20 @@ bool FullInt16::allocate(std::span<std::byte> arena) noexcept {
 }
 
 bool FullInt16::allocate_workspace(Workspace& ws) noexcept {
+    ready_ = false;
     weights_ = ws.alloc_aligned<std::int16_t>(A2Weights<kFullChannels>::kPackedWeights);
     rings_ = ws.alloc_aligned<std::int16_t>(fp32_.ring_total_);
     block_ = ws.alloc_aligned<float>(kFullChannels * block_stride());
     block_tail_ = ws.alloc_aligned<float>(kFullChannels * block_stride());
-    return weights_ != nullptr && rings_ != nullptr && block_ != nullptr &&
-           block_tail_ != nullptr;
+    if (weights_ == nullptr || rings_ == nullptr || block_ == nullptr ||
+        block_tail_ == nullptr) {
+        weights_ = nullptr;
+        rings_ = nullptr;
+        block_ = nullptr;
+        block_tail_ = nullptr;
+        return false;
+    }
+    return true;
 }
 
 bool FullInt16::prepare() noexcept {
@@ -971,10 +979,12 @@ void FullInt16::fill_block(const float* in, std::size_t n, float* block_buf) noe
 
 void FullInt16::process(const float* in, float* out, std::size_t n) noexcept {
     constexpr auto channels = kFullChannels;
-    if (!ready_) {
-        if (out != nullptr) rt::memset(out, 0, n * sizeof(float));
+    if (out == nullptr) return;
+    if (!ready_ || in == nullptr || n == 0) {
+        rt::memset(out, 0, n * sizeof(float));
         return;
     }
+    if (n > fp32_.max_frames_) n = fp32_.max_frames_;
     const auto vector_frames = n & ~std::size_t{3};
     std::uint32_t clipped_layers = 0;
     float clip_ratio = 0.0F;

@@ -5,8 +5,10 @@ Source: Helion — https://github.com/ryosen-audio/helion
 License: Mozilla Public License, v. 2.0 (see LICENSE in this directory)
 Copyright (c) 2026 PP Kun (PPKunOfficial)
 
-Migrated/adapted files (each carries SPDX-License-Identifier: MPL-2.0 and a
-provenance comment):
+All source, header, CMake and script files in this directory start with
+SPDX-License-Identifier: MPL-2.0 and carry a provenance/attribution note.
+
+Migrated/adapted files:
 
   include/nam_a2_helion.hpp          <- libhelion/include/helion/nam_a2.hpp
   include/nam_a2_helion_parallel.hpp <- libhelion/include/helion/nam_parallel.hpp
@@ -17,18 +19,35 @@ provenance comment):
   src/engine.cpp                     <- libhelion/src/nam_a2.cpp (NamA2 facade)
   src/parallel.cpp                   <- libhelion/src/nam_a2_parallel.cpp
 
-New integration/adaptation files (same MPL-2.0 license):
-  include/nam_a2full.h, include/nam_a2lite.h,
+New integration/adaptation source/header/CMake/script files (same MPL-2.0
+license, each starts with SPDX-License-Identifier: MPL-2.0):
+
+  include/nam_a2_helion_full.h, include/nam_a2_helion_lite.h,
   include/nam_a2_helion_geometry.h, src/c_api.cpp,
-  test/helion_a7_tests.cpp, CMakeLists.txt, README.md
+  test/helion_a7_tests.cpp, test/run-armv7-qemu.sh,
+  test/compat/nam_a2full.h, test/compat/nam_a2lite.h,
+  CMakeLists.txt.
+
+Documentation and license metadata (not source files): README.md,
+NOTICE (this file), LICENSE (the MPL-2.0 license text).
+
+API attribution notes:
+
+  * The C API headers nam_a2_helion_full.h / nam_a2_helion_lite.h follow the
+    API style and constant naming conventions of the upstream nam-a2-engine
+    engine headers (MIT License, Copyright (c) 2026 TONE3000), but use
+    isolated nam_a2_helion_* / NAM_A2_HELION_* names and their own opaque
+    layouts. They are not API/ABI-compatible with the official engines.
+  * test/compat/nam_a2full.h and test/compat/nam_a2lite.h are test-only name
+    translation shims for compiling upstream test/accuracy/accuracy.c
+    (MIT License, Copyright (c) 2026 TONE3000) against the isolated extension
+    C API. They are not installed and are not part of the public API.
+  * The upstream repository's LICENSE (MIT, Copyright (c) 2026 TONE3000) and
+    NOTICE remain in the repository root and apply to the official files.
 
 Changes from Helion:
   * Removed Helion Arena/minilib/measure-hook/profiling dependencies in
     favour of a self-contained span Workspace and compiler builtins.
-  * Added an upstream-style C API (nam_a2full_* / nam_a2lite_*) and CMake
-     targets/tests under extensions/helion-a7, isolated from the official
-     engines under engines/ (MIT).
+  * Added the isolated C API and C++20 extension API, CMake targets/tests
+    under extensions/helion-a7, plus concurrency/initialization/bounds fixes.
   * Uses the repository's own namb/namb_reader.{c,h} for .namb parsing.
-
-The upstream repository's LICENSE (MIT, Copyright (c) 2026 TONE3000) and
-NOTICE remain in the repository root and apply to the official files.

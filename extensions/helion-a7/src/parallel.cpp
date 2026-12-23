@@ -4,6 +4,9 @@
 //
 // 从 Helion 的 nam_a2_parallel.cpp 迁入，去掉 Helion 测量钩子依赖，
 // 保持同一套队列/调度/休眠策略；没有 pthread 的构建编译为 stub。
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "nam_a2_helion_parallel.hpp"
 
 #if defined(NAM_A2_HELION_PARALLEL_PTHREAD)
@@ -34,6 +37,19 @@ constexpr std::size_t kWorkerStackBytes = 256U * 1024U;
 // 950ms/1s 的 RT 带宽吃满，内核随后停它约 50ms，tail 直接错过 deadline。
 // 用短睡把 RT 运行时间压到 tail 本身（约 75%），同时把任务启动延迟控制在 50µs。
 constexpr long kIdleSleepNs = 50 * 1000;
+
+bool core_in_range(std::uint32_t core) noexcept {
+#if defined(__linux__)
+    if (core >= static_cast<std::uint32_t>(CPU_SETSIZE)) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof(set), &set) == 0)
+        return CPU_ISSET(static_cast<int>(core), &set) != 0;
+    return true;
+#else
+    return core < 1024U;
+#endif
+}
 } // namespace
 
 void* ParallelService::entry(void* ctx) {
@@ -42,6 +58,8 @@ void* ParallelService::entry(void* ctx) {
 }
 
 bool ParallelService::start(std::uint32_t core, int priority) noexcept {
+    // 校验 core 上界/当前允许集合；非法请求直接失败，调用方回落单核。
+    if (!core_in_range(core)) return false;
     if (has_thread_) stop();
 
     head_.store(0U, std::memory_order_relaxed);
@@ -117,9 +135,9 @@ void ParallelService::run() noexcept {
     }
 #endif
     for (;;) {
-        if (stop_.load(std::memory_order_acquire)) return;
         const std::uint32_t t = tail_.load(std::memory_order_relaxed);
         if (t == head_.load(std::memory_order_acquire)) {
+            if (stop_.load(std::memory_order_acquire)) return;
             // 空闲即短睡：绝不能空转，否则 SCHED_FIFO 会触发 RT 带宽节流。
             struct timespec ts{};
             ts.tv_nsec = kIdleSleepNs;
@@ -133,6 +151,8 @@ void ParallelService::run() noexcept {
             job.tail(job.model, job.dry, job.boundary, job.head_partial, job.out, job.n, job.split);
         }
         if (job.done != nullptr) job.done->store(job.seq, std::memory_order_release);
+        // stop() 到达时仍先把已入队任务执行完并写回 done，再在队列为空时退出；
+        // 这样 Engine::nam_parallel_drain() 不会永久自旋（有界完成）。
     }
 }
 

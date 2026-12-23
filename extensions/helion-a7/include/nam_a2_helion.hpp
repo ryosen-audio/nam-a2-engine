@@ -17,8 +17,8 @@
 //   - AArch64 NEON intrinsics 路径（非 ARMv7 主机/板卡可用）。
 //
 // 与上游官方 C API 的区别：
-//   * 官方 API 的 C 包装在 nam_a2full.h / nam_a2lite.h（同名函数与结构体
-//     风格，状态/权重仍由调用方持有，零堆分配）；
+//   * 隔离 C API 在 nam_a2_helion_full.h / nam_a2_helion_lite.h（名称为
+//     nam_a2_helion_*，不冒充官方 ABI；状态/权重仍由调用方持有，零堆分配）；
 //   * 本头是明确的 C++ 扩展 API，提供 INT16、层流水线与跨核服务。
 //   两种接口都不会改动上游原有引擎。
 //
@@ -164,6 +164,7 @@ template <std::uint32_t Channels> class Model {
     }
 
     bool init_workspace(detail::Workspace& ws, std::uint32_t max_frames) noexcept;
+    void clear_storage() noexcept;
     void reset_state() noexcept;
     void sync_ring_mirror(const Layer& dst, std::size_t n) noexcept;
     void process_impl(const float* in, float* out, std::size_t n) noexcept;
@@ -369,6 +370,13 @@ class Engine {
 
     // 层流水线状态（双缓冲：prefix 写 block N，tail 读 block N-1）。
     void process_parallel(const float* in, float* out, std::size_t n) noexcept;
+    void process_single_core(const float* in, float* out, std::size_t n) noexcept;
+    // 非 max_frames block（或服务已停止但仍有未取走的 tail 输出）安全路径：
+    // 先完整 drain 在途 tail，把上一块输出放入 pending_out_ 环形队列，之后
+    // 单核推进当前输入并保持 +1 block（max_frames 样本）延迟，不与 worker
+    // 并发访问 layers_/head_，也不丢上一块输出。
+    void process_pipeline_fallback(const float* in, float* out, std::size_t n) noexcept;
+    void enter_pipeline_fallback() noexcept;
     void reset_pipeline() noexcept;
 
     static constexpr std::uint32_t kPipelineChannels = kFullChannels;
@@ -383,6 +391,11 @@ class Engine {
     float* head_partial_[2]{};
     float* dry_[2]{};
     float* out_[2]{};
+    // 单核 fallback 的延迟输出环形队列，长度始终为 max_frames_。
+    float* pending_out_{nullptr};
+    std::uint32_t pending_head_{0};
+    std::uint32_t pending_count_{0};
+    bool pipeline_fallback_{false};
 };
 
 } // namespace nam_a2::helion

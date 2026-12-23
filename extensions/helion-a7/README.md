@@ -5,16 +5,21 @@
 - 不修改、不替换官方 `engines/simd`、`engines/cortex-a76`、`engines/cortex-m7`
   的源码、C API 或测试；
 - 根 `CMakeLists.txt` 只增加一个默认 `OFF` 的开关 `NAM_A2_HELION_A7`；
-- 官方 API（`nam_a2full_*` / `nam_a2lite_*` 风格）由本目录自己的
-  `include/nam_a2full.h`、`include/nam_a2lite.h` 提供，符号名与调用约定
-  与官方 engines 一致，可被上游 `test/accuracy` 的 C 测试直接对拍；
-- INT16 混合精度与层流水线通过明确的扩展 API `include/nam_a2_helion.hpp`
+- 扩展 C API 使用**明确隔离的命名/头文件**：`include/nam_a2_helion_full.h`、
+  `include/nam_a2_helion_lite.h`，符号/类型/宏统一为 `nam_a2_helion_*` /
+  `NAM_A2_HELION_*`（扩展自有 API 版本 1、自有不透明布局），不冒充官方
+  `nam_a2full_*` / `nam_a2lite_*` ABI，避免与 `engines/*` 混链冲突；
+- 上游 `test/accuracy/accuracy.c` 通过 `test/compat/` 的**测试专用**名称映射
+  shim 编译到上述隔离 API，不修改上游测试，也不把 shim 放进公共头/安装目录；
+- INT16 混合精度与层流水线通过明确的 C++20 扩展 API `include/nam_a2_helion.hpp`
   提供，不污染官方接口。
 
 来源与许可：代码迁自 [Helion](https://github.com/ryosen-audio/helion)
 （MPL-2.0，Copyright (c) 2026 PP Kun (PPKunOfficial)）。本目录整体按 MPL-2.0
 发布，见 `LICENSE` / `NOTICE`；仓库其余上游文件仍为 MIT（根 `LICENSE`）。
-每个迁入文件头部都有来源与修改说明。
+本目录所有源码、头文件、CMake 与脚本文件均带 `SPDX-License-Identifier:
+MPL-2.0` 与来源/归属说明（C API 头文件另注明 API 风格参考上游 MIT 官方头，
+Copyright (c) 2026 TONE3000；测试 compat shim 注明上游 accuracy.c 的 MIT 归属）。
 
 ## 迁入的优化
 
@@ -40,27 +45,36 @@
 
 ## 接口
 
-### 1. 上游风格 C API（f32，零堆分配）
+### 1. 隔离 C API（f32，零堆分配）
 
-`include/nam_a2full.h` / `include/nam_a2lite.h`：
+`include/nam_a2_helion_full.h` / `include/nam_a2_helion_lite.h`：
 
 ```c
-nam_a2full_weights_t weights;  /* 原始权重流（加载时打包进 state 的 arena） */
-nam_a2full_t         inst;
-nam_a2full_state_t   state;    /* 约 343 KB @ MAX_BUFFER_SIZE=64 */
+nam_a2_helion_full_weights_t weights;  /* 原始权重流（init 时打包进 state arena） */
+nam_a2_helion_full_t         inst;
+nam_a2_helion_full_state_t   state;    /* 约 343 KB @ NAM_A2_HELION_FULL_MAX_BUFFER_SIZE=64 */
 
-nam_a2full_load_weights(&weights, w, n);
-nam_a2full_init(&inst, &weights, &state);
-nam_a2full_prewarm(&inst);
+nam_a2_helion_full_load_weights(&weights, w, n);
+nam_a2_helion_full_init(&inst, &weights, &state);
+nam_a2_helion_full_prewarm(&inst);
 const float* in[1] = {input};
 float* out[1] = {output};
-nam_a2full_process(&inst, in, out, frames);
+nam_a2_helion_full_process(&inst, in, out, frames);
 ```
 
-与官方 API 相同：`reset` 只清状态、`prewarm` 单独跑 6347 个静音样本、
-`set_weights` 后需 `reset` + `prewarm`、`process` 允许 input/output 同缓冲。
-结构体尺寸由 `NAM_A2*_MAX_BUFFER_SIZE`（默认 64）在头文件里用宏算出，
-`src/c_api.cpp` 用 `static_assert` 与 C++ `arena_bytes` 逐项校验。
+- **不冒充官方 ABI**：官方 `nam_a2full_*`/`nam_a2lite_*` 的 API 版本 2、结构体
+  布局与函数集和这里不同；本扩展使用上述独立前缀、`NAM_A2_HELION_*` 常量与
+  自有布局，不能与 `engines/{simd,cortex-a76,cortex-m7}` 的头/目标文件混用。
+- 已提供接口与官方 f32 引擎的非 SIMD 子集一致：`load_weights`、`init`、
+  `set_weights`、`reset`、`prewarm`、`process`。语义：`reset` 只清状态、
+  `prewarm` 单独跑 6347 个静音样本、`set_weights` 后需 `reset` + `prewarm`、
+  `process` 允许 input/output 同缓冲。
+- **明确缺失**：不提供 `prewarm_constant`（不定义 `HAS_PREWARM_CONSTANT`）与
+  内建/烘焙权重接口；INT16 与流水线只在 C++ 扩展 API 中提供。
+- 结构体尺寸由 `NAM_A2_HELION_*_MAX_BUFFER_SIZE`（默认 64）在头文件里用宏算出，
+  `src/c_api.cpp` 用 `static_assert` 与 C++ `arena_bytes` 逐项校验。
+- 上游 `test/accuracy/accuracy.c` 通过 `test/compat/nam_a2full.h` /
+  `nam_a2lite.h` 测试专用 shim 映射到本 API（仅用于对拍，不属于公共 ABI）。
 
 ### 2. C++ 扩展 API（`include/nam_a2_helion.hpp`）
 
@@ -77,9 +91,21 @@ nam_a2full_process(&inst, in, out, frames);
   `set_nam_parallel(service, enabled, split)` / `parallel_active()` /
   `nam_parallel_drain()`。语义与 Helion 的 `NamA2` 一致：
   - 开启流水线时输出 = 单核输出延迟 1 block（第一块输出静音填充）；
-  - `n == max_frames` 才走流水线，其余 block 大小走单核；
+  - 等长 `n == max_frames` block 走双缓冲 worker 并发路径；
+  - 若已有在途/待交付 tail 后传入 `n != max_frames`：先完整 drain 在途
+    tail，把上一块输出放入内部 `pending_out_` 环形队列，再以单核处理当前输入
+    并保持 `max_frames` 样本延迟（+1 block），不与 worker 并发访问
+    `layers_`/`head_`，也不丢上一块输出；之后直到 `reset/set_nam_parallel`
+    前保持该安全延迟路径；
   - A2-Lite、无服务、无 pthread 自动回落单核；
-  - `set_precision(Precision::int16)` 仅 A2-Full + ARMv7 NEON 可用，失败保持原档位。
+  - `set_precision(Precision::int16)` 仅 A2-Full + ARMv7 NEON 可用，失败保持原档位；
+  - `ParallelService::stop()` 会先执行完队列中已提交任务并写回 `done` 再退出，
+    避免 `nam_parallel_drain()` 永久自旋；`start(core, ...)` 拒绝超出
+    `CPU_SETSIZE`/不在当前允许掩码内的 core。
+- `Model::init` / `Engine::init` / `FullInt16::allocate` 失败时清空存储指针并
+  回到可安全调用的空状态（`process` 输出静音、`reset/prewarm/set_precision`
+  不崩）；之后可用足够 arena 再次初始化。`FullInt16::process` 与 f32 一样
+  处理空指针并按 `max_frames` 截断 `n`。
 
 ## 构建与测试
 
@@ -102,15 +128,24 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
   `test/accuracy/a2_reference_f32.c` 的缩短版 accuracy 判据（ESR +12 dB /
   peak error ×4 的相对 float32 裕度，block 1/7/16/48/64/varying）；
 - 层流水线 f32：split=1/9/22 与单核延迟 1 block 逐位一致；关闭/未 attach 与
-  单核逐位一致；Lite 自动回落；`process_split` 单线程逐位一致；
+  单核逐位一致；Lite 自动回落；`process_split` 单线程逐位一致（cap=128/n=128）；
+- 流水线混合 block 安全：`process(64)` 后换 17/23/64/5/31/1/13 等 block 尺寸，
+  输出与单核参考延迟 64 样本逐位一致（无竞态、不丢上一块输出）；直接
+  `ParallelService::stop()` 后在途 tail 完成、drain 有界返回且 pending 输出可取回；
+  `start` 非法 core 被拒绝；stop 前入队任务全部执行并写回 done；
+- 生命周期失败安全：`Model`/`Engine` 正常 init/load 后以小 arena 重初始化失败，
+  `process/reset/prewarm` 安全输出静音且不崩，再以有效 arena 初始化恢复正常；
+- 隔离 C API 冒烟：`nam_a2_helion_full_*` / `nam_a2_helion_lite_*` 权重校验、
+  init/prewarm/process 前 64 帧对官方 golden；
 - INT16（仅 ARMv7 NEON）：与 FP32 峰值误差 ≤0.001 FS、常规信号无削顶、
   f32→int16→f32 往返逐位一致、INT16 流水线 split=1/9/22 逐位一致、过载削顶
-  统计与清零、Lite 拒绝切档；非 NEON 构建验证拒绝切档；
-- `nam_a2_helion_accuracy` 是上游 `test/accuracy/accuracy.c` 与本后端的
-  编译接线（默认只构建、不注册 CTest；完整 20 captures × 1..64 block 的
-  `check-all` 在本机 x86 标量路径上非常慢，需要显式加
-  `-DNAM_A2_HELION_A7_FULL_ACCURACY_TEST=ON` 才注册为 CTest；判据本身由
-  上面的缩短版测试覆盖，含真实权重与随机权重）。
+  统计与清零、Lite 拒绝切档；`FullInt16::process` 的 `n>max_frames` 截断/guard、
+  空 in/out、未 ready 零填充与 allocate 失败安全；非 NEON 构建验证拒绝切档；
+- `nam_a2_helion_accuracy` 是上游 `test/accuracy/accuracy.c` 经
+  `test/compat` 名称映射 shim 与本后端的编译接线（默认只构建、不注册 CTest；
+  完整 20 captures × 1..64 block 的 `check-all` 在本机 x86 标量路径上非常慢，
+  需要显式加 `-DNAM_A2_HELION_A7_FULL_ACCURACY_TEST=ON` 才注册为 CTest；
+  判据本身由上面的缩短版测试覆盖，含真实权重与随机权重）。
 
 ### ARMv7 NEON + QEMU（功能/数值验证）
 
@@ -133,8 +168,23 @@ cmake --build build-helion-arm
 qemu-arm -cpu cortex-a7 ./build-helion-arm/extensions/helion-a7/nam_a2_helion_tests
 ```
 
-也可用 `extensions/helion-a7/test/run-armv7-qemu.sh` 一键完成交叉构建、QEMU
-测试与标量/NEON 对拍（需要上述环境变量或默认路径存在；约 1–2 分钟）。
+也可用 `extensions/helion-a7/test/run-armv7-qemu.sh` 一键完成交叉构建与 QEMU
+验证（需要上述环境变量或默认路径存在；约 2–3 分钟）：NEON 与
+`-DNAM_A2_HELION_SCALAR=1` 两个构建都运行**完整自检断言**，随后导出 golden
+输入输出做严格比较——检查文件长度一致/非空/有限值，要求 NEON vs scalar、
+NEON vs golden、scalar vs golden 均满足 `max_abs <= 1e-5` 且 `ESR <= -120 dB`
+（Full NEON vs scalar 并非逐位；Lite 实测逐位但仍按同一阈值断言），任一失败
+Python 以非零退出，脚本不会打印 PASS。
+
+并发回归可用 TSAN 单独跑（无需改默认构建）：
+
+```sh
+cmake -S . -B build-helion-tsan -G Ninja -DNAM_A2_HELION_A7=ON \
+  -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+cmake --build build-helion-tsan --target nam_a2_helion_tests
+TSAN_OPTIONS=halt_on_error=1 ./build-helion-tsan/extensions/helion-a7/nam_a2_helion_tests --pipeline-mixed
+```
 
 ### 标量 / NEON 等价性
 
@@ -146,8 +196,9 @@ NEON 路径与标量路径共用同一份 `A2Weights` 打包、环形布局与 h
    走 `layer_scalar`/`head_scalar`），用
    `nam_a2_helion_tests --emit weights/a2full.namb test/golden_input.raw out.raw 64`
    导出同一输入输出，比较两者与官方 golden 的 ESR / max abs。
-2. 标量/NEON 两条路径都通过宿主机/ARMv7 的 golden 与缩短版 accuracy 判据；
-   `Engine` 的 f32 流水线逐位性在两条路径上都以同一份测试断言。
+2. 标量/NEON 两条路径都运行完整自检（golden / 缩短版 accuracy / 流水线 /
+   生命周期 / C API）并通过；`run-armv7-qemu.sh` 对两者输出按明确
+   `max_abs <= 1e-5`、`ESR <= -120 dB` 阈值断言并失败退出。
 3. AArch64 NEON 路径（`src/neon_aarch64.cpp`）只做编译检查，未在本机运行；
    需在 AArch64 主机或 CI 上跑同一测试。
 
@@ -165,6 +216,8 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
 ```
 
 扩展只新增 `extensions/helion-a7/`、根 `CMakeLists.txt` 末尾一个 `OFF` 选项块、
-`NOTICE` 一段与根 `LICENSE` 无关的说明；上游官方目录零改动。若上游修改了
+`NOTICE` 一段与根 `LICENSE` 无关的说明；上游官方目录零改动。
+`-DNAM_A2_HELION_FREESTANDING=ON` 时扩展关闭 POSIX/pthread 服务且不链接
+`Threads::Threads`（线程 stub、流水线回落单核）。若上游修改了
 `test/accuracy/accuracy.c` / `reference/a2_reference.c` 的接口，只需同步
 `extensions/helion-a7/CMakeLists.txt` 的测试源路径；官方内核不需要重写。

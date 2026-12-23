@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "nam_a2_helion.hpp"
+#include "nam_a2_helion_full.h"
+#include "nam_a2_helion_lite.h"
 
 extern "C" {
 #include "a2_reference.h"
@@ -427,7 +429,7 @@ void test_split_single_thread() {
         check(false, "process_split：读取模型");
         return;
     }
-    constexpr std::uint32_t cap = 64U;
+    constexpr std::uint32_t cap = 128U;
     constexpr std::size_t n = 128U;
     std::vector<std::byte> mem(Full::arena_bytes(cap) + 16U, std::byte{0});
     Full m;
@@ -447,6 +449,258 @@ void test_split_single_thread() {
         all = all && (std::memcmp(ref.data(), out.data(), n * sizeof(float)) == 0);
     }
     check(all, "process_split：单线程 split 路径与 process() 逐位一致");
+}
+
+// ---------------------------------------------------------------- 并发/生命周期/边界回归
+
+namespace {
+void counting_tail(void* model, const float*, const float*, const float*, float*,
+                   std::size_t, std::uint32_t) noexcept {
+    static_cast<std::atomic<std::uint32_t>*>(model)->fetch_add(1U, std::memory_order_relaxed);
+}
+} // namespace
+
+void test_parallel_service_safety() {
+    ParallelService bad;
+    check(!bad.start(0xFFFFFFFFu, 0) && !bad.active(),
+          "ParallelService：非法 core 上界被拒绝");
+
+    ParallelService s;
+    if (!s.start(0, 0)) {
+        check(false, "ParallelService：启动失败");
+        return;
+    }
+    std::atomic<std::uint32_t> calls{0};
+    std::atomic<std::uint32_t> done{0};
+    for (std::uint32_t i = 1; i <= ParallelService::kQueue; ++i) {
+        ParallelJob job{};
+        job.model = &calls;
+        job.tail = &counting_tail;
+        job.done = &done;
+        job.seq = i;
+        s.submit(job);
+    }
+    s.stop(); // 必须先把已入队任务执行完并写回 done，再退出
+    check(!s.active() && calls.load() == ParallelService::kQueue &&
+              done.load() == ParallelService::kQueue,
+          "ParallelService：stop 前入队任务全部执行并写回 done");
+}
+
+void test_pipeline_mixed_blocks() {
+    ModelRunner ref_runner, par_runner;
+    const bool loaded = ref_runner.init("weights/a2full.namb", 64U) &&
+                        par_runner.init("weights/a2full.namb", 64U);
+    check(loaded, "流水线混合块：加载两个 Engine");
+    if (!loaded) return;
+
+    constexpr std::uint32_t cap = 64U;
+    const std::uint32_t block_sizes[] = {64U, 17U, 23U, 64U, 5U, 31U, 64U, 1U, 13U};
+    std::size_t total = 0;
+    for (std::uint32_t b : block_sizes) total += b;
+    std::vector<float> input(total);
+    for (std::size_t i = 0; i < total; ++i) {
+        const float t = static_cast<float>(i) / 48000.0F;
+        input[i] = 0.25F * std::sin(2.0F * 3.14159265F * 220.0F * t) +
+                   0.10F * std::sin(2.0F * 3.14159265F * 910.0F * t);
+    }
+
+    ref_runner.engine().set_nam_parallel(nullptr, false, 0U);
+    std::vector<float> ref(total);
+    for (std::size_t pos = 0, bi = 0; pos < total; ++bi) {
+        const std::uint32_t n = block_sizes[bi % std::size(block_sizes)];
+        ref_runner.engine().process(input.data() + pos, ref.data() + pos, n);
+        pos += n;
+    }
+
+    ParallelService service;
+    if (!service.start(0, 0)) {
+        check(false, "流水线混合块：ParallelService 启动失败");
+        return;
+    }
+    par_runner.engine().set_nam_parallel(&service, true, 9U);
+    if (!par_runner.engine().parallel_active()) {
+        service.stop();
+        check(false, "流水线混合块：parallel_active 未生效");
+        return;
+    }
+    std::vector<float> out(total, 0.0F);
+    for (std::size_t pos = 0, bi = 0; pos < total; ++bi) {
+        const std::uint32_t n = block_sizes[bi % std::size(block_sizes)];
+        par_runner.engine().process(input.data() + pos, out.data() + pos, n);
+        pos += n;
+    }
+    par_runner.engine().set_nam_parallel(nullptr, false, 0U);
+    service.stop();
+
+    bool ok = true;
+    bool signal = false;
+    for (std::size_t t = 0; t < total; ++t) {
+        const float want = t < cap ? 0.0F : ref[t - cap];
+        if (out[t] != want) ok = false;
+        if (std::fabs(want) > 1e-5F) signal = true;
+    }
+    check(ok && signal,
+          "流水线混合块：换 block 大小先 drain/fallback，无竞态且保持 +1 block 输出");
+
+    // 直接 stop service 时在途 tail 必须完成；随后 drain 有界返回且上一块输出可取回。
+    ModelRunner stop_runner;
+    if (!stop_runner.init("weights/a2full.namb", cap)) {
+        check(false, "ParallelService stop：Engine 加载失败");
+        return;
+    }
+    ParallelService s2;
+    if (!s2.start(0, 0)) {
+        check(false, "ParallelService stop：启动失败");
+        return;
+    }
+    stop_runner.engine().set_nam_parallel(&s2, true, 9U);
+    std::vector<float> first(cap, 0.0F);
+    stop_runner.engine().process(input.data(), first.data(), cap); // 提交 tail，结果尚未交付
+    s2.stop();                                                      // worker 处理完队列再退出
+    stop_runner.engine().nam_parallel_drain();                      // 不得永久自旋
+    std::vector<float> next(17, 0.0F);
+    stop_runner.engine().process(input.data() + cap, next.data(), 17);
+    bool ok2 = true;
+    for (std::size_t i = 0; i < 17; ++i)
+        if (next[i] != ref[i]) ok2 = false;
+    stop_runner.engine().set_nam_parallel(nullptr, false, 0U);
+    check(ok2, "ParallelService::stop：drain 有界完成且上一块 tail 输出未丢失");
+}
+
+void test_reinit_failure_safety() {
+    std::vector<std::byte> model;
+    if (!read_bytes(root_dir() + "/weights/a2full.namb", &model)) {
+        check(false, "重初始化失败：读取模型");
+        return;
+    }
+    constexpr std::uint32_t cap = 64U;
+    std::vector<float> in(cap), out(cap), ref(cap);
+    for (std::size_t i = 0; i < cap; ++i) {
+        const float t = static_cast<float>(i) / 48000.0F;
+        in[i] = 0.3F * std::sin(2.0F * 3.14159265F * 220.0F * t);
+    }
+    bool signal = false;
+
+    std::vector<std::byte> mem(Full::arena_bytes(cap) + 1U, std::byte{0});
+    std::vector<std::byte> tiny(64U, std::byte{0});
+    Full m;
+    const bool ok1 = m.init(std::span<std::byte>(mem).subspan(1U), cap) &&
+                     m.load_namb(model.data(), model.size());
+    m.reset();
+    m.process(in.data(), ref.data(), cap);
+    for (float v : ref) signal = signal || std::fabs(v) > 1e-5F;
+    const bool bad = m.init(tiny, cap); // 失败后不得留下 loaded_=true + 空指针
+    std::fill(out.begin(), out.end(), 7.0F);
+    m.process(in.data(), out.data(), cap);
+    bool zeros = true;
+    for (float v : out) zeros = zeros && (v == 0.0F);
+    m.reset();
+    m.prewarm();
+    (void)m.load_weights(nullptr, 0U, false);
+    std::vector<float> again(cap, 0.0F);
+    const bool reok = m.init(std::span<std::byte>(mem).subspan(1U), cap) &&
+                      m.load_namb(model.data(), model.size());
+    if (reok) {
+        m.reset();
+        m.process(in.data(), again.data(), cap);
+    }
+    check(ok1 && !bad, "重初始化失败：Model 容量不足返回 false");
+    check(zeros && signal, "重初始化失败：Model process/reset/prewarm 安全不崩");
+    check(reok && std::memcmp(ref.data(), again.data(), cap * sizeof(float)) == 0,
+          "重初始化失败：Model 以有效 arena 再次初始化恢复正常");
+
+    // Engine：正常初始化/处理 → 小 arena 重初始化失败 → process 安全输出静音 → 再初始化恢复。
+    std::vector<std::byte> emem(Engine::arena_bytes(cap) + 1U, std::byte{0});
+    Engine e;
+    const bool e1 = e.init(std::span<std::byte>(emem).subspan(1U), cap) &&
+                    e.load_namb(model.data(), model.size());
+    e.set_nam_parallel(nullptr, false, 0U);
+    std::vector<float> eref(cap, 0.0F), eout(cap, 0.0F);
+    e.process(in.data(), eref.data(), cap);
+    const bool ebad = e.init(tiny, cap);
+    std::fill(eout.begin(), eout.end(), 9.0F);
+    e.process(in.data(), eout.data(), cap);
+    bool ezeros = true;
+    for (float v : eout) ezeros = ezeros && (v == 0.0F);
+    e.reset();
+    e.prewarm();
+    (void)e.set_precision(Precision::f32);
+    e.nam_parallel_drain();
+    std::vector<std::byte> near(Engine::arena_bytes(cap) - 64U, std::byte{0});
+    const bool enear = e.init(near, cap);
+    e.process(in.data(), eout.data(), cap);
+    bool nzeros = true;
+    for (float v : eout) nzeros = nzeros && (v == 0.0F);
+    const bool e2 = e.init(std::span<std::byte>(emem).subspan(1U), cap) &&
+                    e.load_namb(model.data(), model.size());
+    std::vector<float> eagain(cap, 0.0F);
+    if (e2) e.process(in.data(), eagain.data(), cap);
+    check(e1 && !ebad && !enear, "重初始化失败：Engine 容量不足返回 false");
+    check(ezeros && nzeros, "重初始化失败：Engine process/reset/prewarm/precision 安全不崩");
+    check(e2 && std::memcmp(eref.data(), eagain.data(), cap * sizeof(float)) == 0,
+          "重初始化失败：Engine 以有效 arena 再次初始化恢复正常");
+}
+
+void test_isolated_c_api() {
+    // 隔离 C API：nam_a2_helion_full_* / nam_a2_helion_lite_* 冒烟 + 对官方 golden。
+    std::vector<std::byte> model;
+    std::vector<float> in, golden;
+    if (!read_bytes(root_dir() + "/weights/a2full.namb", &model) ||
+        !read_f32(root_dir() + "/test/golden_input.raw", &in) ||
+        !read_f32(root_dir() + "/test/golden_a2full_output.raw", &golden)) {
+        check(false, "隔离 C API：读取 A2-Full 夹具");
+        return;
+    }
+    namb_model_t m{};
+    const bool parsed = namb_parse(model.data(), model.size(), &m) == NAMB_OK;
+    if (!parsed) {
+        check(false, "隔离 C API：解析 A2-Full");
+        return;
+    }
+    static nam_a2_helion_full_weights_t fw;
+    static nam_a2_helion_full_state_t fs;
+    static nam_a2_helion_full_t fi;
+    const int full_n = static_cast<int>(m.weight_count);
+    const bool reject = nam_a2_helion_full_load_weights(&fw, m.weights, full_n - 1) == -1;
+    const bool loadw = nam_a2_helion_full_load_weights(&fw, m.weights, full_n) == 0;
+    nam_a2_helion_full_init(&fi, &fw, &fs);
+    nam_a2_helion_full_prewarm(&fi);
+    std::vector<float> out(64U);
+    const float* ip[1] = {in.data()};
+    float* op[1] = {out.data()};
+    nam_a2_helion_full_process(&fi, ip, op, 64);
+    bool full_ok = true;
+    for (std::size_t i = 0; i < 64U; ++i)
+        full_ok = full_ok && std::isfinite(out[i]) &&
+                  std::fabs(out[i] - golden[i]) <= 1e-5F;
+
+    std::vector<std::byte> lmodel;
+    std::vector<float> lgolden;
+    if (!read_bytes(root_dir() + "/weights/a2lite.namb", &lmodel) ||
+        !read_f32(root_dir() + "/test/golden_a2lite_output.raw", &lgolden)) {
+        check(false, "隔离 C API：读取 A2-Lite 夹具");
+        return;
+    }
+    namb_model_t lm{};
+    const bool lparsed = namb_parse(lmodel.data(), lmodel.size(), &lm) == NAMB_OK;
+    static nam_a2_helion_lite_weights_t lw;
+    static nam_a2_helion_lite_state_t ls;
+    static nam_a2_helion_lite_t li;
+    const int lite_n = static_cast<int>(lm.weight_count);
+    const bool lload =
+        lparsed && nam_a2_helion_lite_load_weights(&lw, lm.weights, lite_n) == 0;
+    nam_a2_helion_lite_init(&li, &lw, &ls);
+    nam_a2_helion_lite_prewarm(&li);
+    std::vector<float> lout(64U);
+    const float* lip[1] = {in.data()};
+    float* lop[1] = {lout.data()};
+    nam_a2_helion_lite_process(&li, lip, lop, 64);
+    bool lite_ok = true;
+    for (std::size_t i = 0; i < 64U; ++i)
+        lite_ok = lite_ok && std::isfinite(lout[i]) &&
+                  std::fabs(lout[i] - lgolden[i]) <= 1e-5F;
+    check(reject && loadw && full_ok, "隔离 C API：A2-Full 权重校验/初始化/前 64 帧对 golden");
+    check(lload && lite_ok, "隔离 C API：A2-Lite 权重校验/初始化/前 64 帧对 golden");
 }
 
 // ---------------------------------------------------------------- INT16 混合精度
@@ -573,6 +827,90 @@ void test_int16() {
     }
 }
 
+void test_int16_bounds_guard() {
+#if NAM_A2_HELION_NEON && defined(__arm__)
+    if (!FullInt16::available()) return;
+    std::vector<std::byte> model;
+    if (!read_bytes(root_dir() + "/weights/a2full.namb", &model)) {
+        check(false, "FullInt16 边界：读取模型");
+        return;
+    }
+    constexpr std::uint32_t cap = 64U;
+    std::vector<std::byte> fp_mem(Full::arena_bytes(cap) + 1U, std::byte{0});
+    Full fp;
+    if (!fp.init(std::span<std::byte>(fp_mem).subspan(1U), cap) ||
+        !fp.load_namb(model.data(), model.size())) {
+        check(false, "FullInt16 边界：FP32 模型初始化");
+        return;
+    }
+    FullInt16 q(fp);
+    std::vector<std::byte> q_mem(FullInt16::arena_bytes(cap) + 1U, std::byte{0});
+    if (!q.allocate(std::span<std::byte>(q_mem).subspan(1U)) || !q.prepare()) {
+        check(false, "FullInt16 边界：allocate/prepare");
+        return;
+    }
+    std::vector<float> in(200U);
+    for (std::size_t i = 0; i < in.size(); ++i)
+        in[i] = 0.3F * std::sin(0.02F * static_cast<float>(i));
+
+    std::vector<float> ref(cap);
+    q.reset();
+    q.process(in.data(), ref.data(), cap);
+
+    // n > max_frames：截断到 cap，输出与 n=cap 逐位一致，guard 不被写。
+    std::vector<float> out(200U, 3.0F);
+    q.reset();
+    q.process(in.data(), out.data(), 200U);
+    bool same = std::memcmp(ref.data(), out.data(), cap * sizeof(float)) == 0;
+    bool guard = true;
+    for (std::size_t i = cap; i < out.size(); ++i)
+        if (out[i] != 3.0F) guard = false;
+    check(same && guard, "FullInt16::process 截断 n>max_frames 且不越界写输出/arena");
+
+    // in == nullptr：输出静音，guard 保持。
+    std::fill(out.begin(), out.end(), 3.0F);
+    q.reset();
+    q.process(nullptr, out.data(), cap);
+    bool zeros = true;
+    for (std::size_t i = 0; i < cap; ++i)
+        if (out[i] != 0.0F) zeros = false;
+    guard = true;
+    for (std::size_t i = cap; i < out.size(); ++i)
+        if (out[i] != 3.0F) guard = false;
+    check(zeros && guard, "FullInt16::process 空输入安全输出静音");
+
+    // out == nullptr：安全返回。
+    q.process(in.data(), nullptr, cap);
+    check(true, "FullInt16::process 空输出指针安全返回");
+
+    // !ready：零填充 n 样本且不越界写 guard。
+    q.invalidate();
+    std::vector<float> big(256U, 5.0F);
+    q.process(in.data(), big.data(), 200U);
+    bool allzero = true;
+    for (std::size_t i = 0; i < 200U; ++i)
+        if (big[i] != 0.0F) allzero = false;
+    guard = true;
+    for (std::size_t i = 200U; i < big.size(); ++i)
+        if (big[i] != 5.0F) guard = false;
+    check(allzero && guard, "FullInt16::process 未 ready 时零填充且不越界");
+
+    // allocate 失败：对象安全，process 输出静音。
+    FullInt16 q2(fp);
+    std::vector<std::byte> tiny(32U, std::byte{0});
+    const bool afail = !q2.allocate(std::span<std::byte>(tiny));
+    std::vector<float> o(200U, 3.0F);
+    q2.process(in.data(), o.data(), cap);
+    bool z2 = true;
+    for (std::size_t i = 0; i < cap; ++i)
+        if (o[i] != 0.0F) z2 = false;
+    guard = true;
+    for (std::size_t i = cap; i < o.size(); ++i)
+        if (o[i] != 3.0F) guard = false;
+    check(afail && z2 && guard, "FullInt16::allocate 失败后对象安全");
+#endif
+}
+
 // ---------------------------------------------------------------- CLI（供标量/NEON 对比脚本）
 
 int run_emit(int argc, char** argv, bool int16) {
@@ -617,9 +955,16 @@ int run_all() {
     std::printf("== helion-a7 层流水线 ==\n");
     test_pipeline_f32();
     test_split_single_thread();
+    test_parallel_service_safety();
+    test_pipeline_mixed_blocks();
+
+    std::printf("== helion-a7 生命周期/隔离 C API ==\n");
+    test_reinit_failure_safety();
+    test_isolated_c_api();
 
     std::printf("== helion-a7 INT16 混合精度 ==\n");
     test_int16();
+    test_int16_bounds_guard();
 
     std::printf("helion_a7_tests: %s (%d failures)\n", g_fails == 0 ? "PASS" : "FAIL", g_fails);
     return g_fails == 0 ? 0 : 1;
@@ -630,5 +975,12 @@ int run_all() {
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--emit") == 0) return run_emit(argc, argv, false);
     if (argc >= 2 && std::strcmp(argv[1], "--emit-int16") == 0) return run_emit(argc, argv, true);
+    if (argc >= 2 && std::strcmp(argv[1], "--pipeline-mixed") == 0) {
+        test_parallel_service_safety();
+        test_pipeline_mixed_blocks();
+        std::printf("helion_a7_tests[--pipeline-mixed]: %s (%d failures)\n",
+                    g_fails == 0 ? "PASS" : "FAIL", g_fails);
+        return g_fails == 0 ? 0 : 1;
+    }
     return run_all();
 }

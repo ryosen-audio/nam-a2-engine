@@ -55,4 +55,7 @@ extensions/helion-a7/
   test/, bench/, example/ and the rest of this repository remain under the
   MIT License (see LICENSE). The extension is isolated under a subdirectory
   with its own LICENSE and is built only with -DNAM_A2_HELION_A7=ON
-  (or by linking the nam_a2::helion_a7 CMake target).
+  (or by linking the nam_a2::helion_a7 CMake target). Its C API uses isolated
+  nam_a2_helion_* symbols/headers (not ABI-compatible with the official
+  engines); API style is adapted from the upstream MIT engine headers
+  (Copyright (c) 2026 TONE3000). See extensions/helion-a7/NOTICE for details.
