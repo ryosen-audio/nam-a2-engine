@@ -754,11 +754,9 @@ void test_parallel_service_safety() {
 }
 
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
-void test_parallel_stop_lost_wakeup_stress() {
-    // 压力/交错回归：worker 空闲分支（head 空 -> stop_ 检查）与音频线程
-    // submit、控制线程 stop 三方竞争；覆盖“空队列检查后 publish -> stop ->
-    // worker 直接 return”的丢任务窗口。旧实现会偶发 calls/done 为 0 而
-    // submit 已返回 true。
+void test_parallel_submit_stop_stress() {
+    // 并发 submit/stop 压力测试（不宣称确定性命中空闲分支窗口；窗口由下方
+    // NAM_A2_HELION_TESTING 确定性测试覆盖）。
     constexpr int kRounds = 400;
     bool ok = true;
     int accepted_rounds = 0;
@@ -774,13 +772,13 @@ void test_parallel_stop_lost_wakeup_stress() {
         std::atomic<bool> go{false};
         std::atomic<bool> attempting{false};
         std::thread producer([&] {
-            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-            attempting.store(true, std::memory_order_release);
             ParallelJob job{};
             job.model = &calls;
             job.tail = &counting_tail;
             job.done = &done;
             job.seq = 1U;
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            attempting.store(true, std::memory_order_release);
             accepted.store(s.submit(job), std::memory_order_release);
         });
         go.store(true, std::memory_order_release);
@@ -801,7 +799,68 @@ void test_parallel_stop_lost_wakeup_stress() {
         }
     }
     check(ok && accepted_rounds > 0,
-          "ParallelService：并发 submit/stop 压力交错（空闲 stop 窗口不丢任务/done）");
+          "ParallelService：并发 submit/stop 压力（已接受任务完成、拒绝无副作用）");
+}
+#endif
+
+#if NAM_A2_HELION_PARALLEL_AVAILABLE && defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+namespace {
+std::atomic<bool> g_parallel_idle_entered{false};
+std::atomic<bool> g_parallel_idle_release{false};
+std::atomic<bool> g_parallel_stop_armed{false};
+std::atomic<bool> g_parallel_stop_release{false};
+
+void parallel_idle_gate_hook() noexcept {
+    g_parallel_idle_entered.store(true, std::memory_order_seq_cst);
+    while (!g_parallel_idle_release.load(std::memory_order_seq_cst))
+        std::this_thread::yield();
+}
+
+void parallel_stop_join_gate_hook() noexcept {
+    g_parallel_stop_armed.store(true, std::memory_order_seq_cst);
+    while (!g_parallel_stop_release.load(std::memory_order_seq_cst))
+        std::this_thread::yield();
+}
+} // namespace
+
+void test_parallel_stop_lost_wakeup_window() {
+    // 确定性交错：worker 在空闲分支读到空 head 后暂停（idle hook）；
+    // 主线程发布任务，stop 线程置 stop_=true 后暂停在 join 前（stop hook），
+    // 再放行 worker。旧实现看到 stop_ 直接 return 会漏执行已接受任务；
+    // 修复后必须重新 acquire 读 head_ 并执行任务/写回 done。
+    g_parallel_idle_entered.store(false, std::memory_order_seq_cst);
+    g_parallel_idle_release.store(false, std::memory_order_seq_cst);
+    g_parallel_stop_armed.store(false, std::memory_order_seq_cst);
+    g_parallel_stop_release.store(false, std::memory_order_seq_cst);
+    ParallelService s;
+    detail::set_parallel_idle_test_hook(&parallel_idle_gate_hook);
+    detail::set_parallel_stop_join_test_hook(&parallel_stop_join_gate_hook);
+    if (!s.start(0, 0)) {
+        detail::set_parallel_idle_test_hook(nullptr);
+        detail::set_parallel_stop_join_test_hook(nullptr);
+        check(false, "ParallelService：空闲 stop 窗口测试启动失败");
+        return;
+    }
+    while (!g_parallel_idle_entered.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    std::atomic<std::uint32_t> calls{0};
+    std::atomic<std::uint32_t> done{0};
+    ParallelJob job{};
+    job.model = &calls;
+    job.tail = &counting_tail;
+    job.done = &done;
+    job.seq = 1U;
+    const bool accepted = s.submit(job);
+    std::thread stopper([&] { s.stop(); });
+    while (!g_parallel_stop_armed.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    // 此刻 worker 仍停在 head 空读之后、stop_ 检查之前，且 stop_ 已为 true。
+    g_parallel_idle_release.store(true, std::memory_order_seq_cst);
+    g_parallel_stop_release.store(true, std::memory_order_seq_cst);
+    stopper.join();
+    detail::set_parallel_idle_test_hook(nullptr);
+    detail::set_parallel_stop_join_test_hook(nullptr);
+    check(accepted && calls.load(std::memory_order_relaxed) == 1U &&
+              done.load(std::memory_order_relaxed) == 1U && !s.active(),
+          "ParallelService：空闲分支 stop 确定性交错（已接受任务执行且 done 写回）");
 }
 #endif
 
@@ -811,6 +870,10 @@ void test_pipeline_mixed_blocks() {
                         par_runner.init("weights/a2full.namb", 64U);
     check(loaded, "流水线混合块：加载两个 Engine");
     if (!loaded) return;
+    {
+        Engine cold;
+        check(!cold.set_precision(Precision::f32), "set_precision：未初始化返回 false");
+    }
 
     constexpr std::uint32_t cap = 64U;
     auto make_signal = [](std::size_t n, std::size_t offset) {
@@ -852,13 +915,15 @@ void test_pipeline_mixed_blocks() {
     par_runner.engine().set_nam_parallel(&service, true, 9U);
     check(!par_runner.engine().parallel_active(),
           "流水线混合块：无 pthread 时回落单核");
+    const bool same_precision_fallback = par_runner.engine().set_precision(Precision::f32);
     for (std::size_t pos = 0, bi = 0; pos < total; ++bi) {
         const std::uint32_t n = sizes[bi % std::size(sizes)];
         par_runner.engine().process(input.data() + pos, out.data() + pos, n);
         pos += n;
     }
-    check(std::memcmp(ref.data(), out.data(), ref.size() * sizeof(float)) == 0,
-          "流水线混合块：无 pthread 单核回退输出与单核逐位一致");
+    check(same_precision_fallback &&
+              std::memcmp(ref.data(), out.data(), ref.size() * sizeof(float)) == 0,
+          "流水线混合块：无 pthread 单核回退且同档位 set_precision 幂等");
     service.stop();
     return;
 #else
@@ -880,13 +945,20 @@ void test_pipeline_mixed_blocks() {
     }
     std::vector<float> refA(kSteadyBlocks * cap, 0.0F);
     std::vector<float> outA(kSteadyBlocks * cap, 0.0F);
+    bool same_precision_inflight = true;
     for (std::size_t b = 0; b < kSteadyBlocks; ++b) {
         ref_runner.engine().process(inputA.data() + b * cap, refA.data() + b * cap, cap);
         par_runner.engine().process(inputA.data() + b * cap, outA.data() + b * cap, cap);
+        if (b == 0U) {
+            // 同档位幂等：即使在途 tail 尚未取回，也不得 drain/reset 打断流水线。
+            same_precision_inflight = par_runner.engine().set_precision(Precision::f32);
+        }
     }
     bool sigA = false;
-    const bool steady_ok = delayed_equal(outA, refA, sigA) && sigA;
-    check(steady_ok, "流水线混合块：连续 max_frames 稳态双缓冲输出逐位保持 +1 block 延迟");
+    const bool steady_ok =
+        same_precision_inflight && delayed_equal(outA, refA, sigA) && sigA;
+    check(steady_ok,
+          "流水线混合块：连续 max_frames 稳态双缓冲 + 同档位 set_precision 不打断在途 tail");
 
     // 段 B：切小/大 block 触发并保持单核 pending fallback。
     const std::uint32_t fallback_blocks[] = {17U, 23U, 64U, 5U, 31U, 1U, 13U, 57U, 64U};
@@ -895,11 +967,20 @@ void test_pipeline_mixed_blocks() {
     auto inputB = make_signal(fb_total, inputA.size());
     std::vector<float> refB(fb_total, 0.0F);
     std::vector<float> outB(fb_total, 0.0F);
+    bool same_precision_in_fallback = true;
     {
         std::size_t pos = 0;
+        bool first = true;
         for (std::uint32_t n : fallback_blocks) {
             ref_runner.engine().process(inputB.data() + pos, refB.data() + pos, n);
             par_runner.engine().process(inputB.data() + pos, outB.data() + pos, n);
+            if (first) {
+                // fallback 下同档位 set_precision 也不得清 fallback/队列。
+                same_precision_in_fallback =
+                    par_runner.engine().set_precision(Precision::f32) &&
+                    !par_runner.engine().parallel_active();
+                first = false;
+            }
             pos += n;
         }
     }
@@ -910,8 +991,8 @@ void test_pipeline_mixed_blocks() {
     outAB.insert(outAB.end(), outB.begin(), outB.end());
     bool sigAB = false;
     const bool fallback_ok = delayed_equal(outAB, refAB, sigAB) && sigAB;
-    check(fallback_ok && fallback_inactive,
-          "流水线混合块：切小/大 block 走 fallback，无竞态且全程逐位保持 +max_frames 延迟");
+    check(fallback_ok && fallback_inactive && same_precision_in_fallback,
+          "流水线混合块：切小/大 block 走 fallback（同档位 set_precision 不打断）且逐位保持延迟");
 
     // 段 C：fallback 后重新 set_nam_parallel 恢复双缓冲（模型历史不重置）。
     auto inputC = make_signal(kSteadyBlocks * cap, inputA.size() + inputB.size());
@@ -980,8 +1061,20 @@ void test_pipeline_mixed_blocks() {
 }
 
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+namespace {
+std::atomic<bool> g_engine_process_entered{false};
+std::atomic<bool> g_engine_process_release{false};
+
+void engine_process_gate_hook() noexcept {
+    g_engine_process_entered.store(true, std::memory_order_seq_cst);
+    while (!g_engine_process_release.load(std::memory_order_seq_cst))
+        std::this_thread::yield();
+}
+} // namespace
+
 void test_pipeline_audio_stop() {
-    constexpr std::uint32_t cap = 256U;
+    constexpr std::uint32_t cap = 64U;
     constexpr std::uint32_t blocks = 8U;
     ModelRunner ref_runner, par_runner;
     const bool loaded = ref_runner.init("weights/a2full.namb", cap) &&
@@ -1011,29 +1104,71 @@ void test_pipeline_audio_stop() {
         return;
     }
     std::vector<float> out(blocks * cap, 0.0F);
+    // 第一块建立 +1 block 延迟并确认 tail0 完成，随后安装测试钩子。
+    par_runner.engine().process(input.data(), out.data(), cap);
+    par_runner.engine().nam_parallel_drain();
+    g_engine_process_entered.store(false, std::memory_order_seq_cst);
+    g_engine_process_release.store(false, std::memory_order_seq_cst);
+    detail::set_engine_process_test_hook(&engine_process_gate_hook);
+    std::thread audio([&] {
+        for (std::uint32_t b = 1; b < blocks; ++b)
+            par_runner.engine().process(input.data() + b * cap, out.data() + b * cap, cap);
+    });
+    // 音频线程进入 Engine::process 入口钩子后暂停；主线程确认其在途再 stop。
+    while (!g_engine_process_entered.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    const bool overlap_confirmed = !g_engine_process_release.load(std::memory_order_seq_cst);
+    service.stop(); // 与正在执行的 Engine::process() 确定性重叠
+    const bool stopped = !service.active();
+    g_engine_process_release.store(true, std::memory_order_seq_cst);
+    audio.join();
+    detail::set_engine_process_test_hook(nullptr);
+    bool ok = true;
+    bool signal = false;
+    for (std::size_t t = 0; t < out.size(); ++t) {
+        const float want = t < cap ? 0.0F : ref_out[t - cap];
+        if (out[t] != want) ok = false;
+        signal = signal || std::fabs(want) > 1e-5F;
+    }
+    par_runner.engine().set_nam_parallel(nullptr, false, 0U);
+    check(overlap_confirmed && stopped && ok && signal,
+          "音频线程运行中 ParallelService::stop（测试钩子确认 stop 时 process 在途）："
+          "有界返回且输出保持延迟");
+}
+#else
+void test_pipeline_audio_stop() {
+    constexpr std::uint32_t cap = 64U;
+    constexpr std::uint32_t blocks = 16U;
+    ModelRunner ref_runner, par_runner;
+    const bool loaded = ref_runner.init("weights/a2full.namb", cap) &&
+                        par_runner.init("weights/a2full.namb", cap);
+    check(loaded, "音频线程运行中 stop：加载两个 Engine");
+    if (!loaded) return;
+    std::vector<float> input(blocks * cap);
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const float t = static_cast<float>(i) / 48000.0F;
+        input[i] = 0.25F * std::sin(2.0F * 3.14159265F * 220.0F * t) +
+                   0.10F * std::sin(2.0F * 3.14159265F * 910.0F * t);
+    }
+    ref_runner.engine().set_nam_parallel(nullptr, false, 0U);
+    std::vector<float> ref_out(blocks * cap, 0.0F);
+    for (std::uint32_t b = 0; b < blocks; ++b)
+        ref_runner.engine().process(input.data() + b * cap, ref_out.data() + b * cap, cap);
+    ParallelService service;
+    if (!service.start(0, 0)) {
+        check(false, "音频线程运行中 stop：ParallelService 启动失败");
+        return;
+    }
+    par_runner.engine().set_nam_parallel(&service, true, 9U);
+    std::vector<float> out(blocks * cap, 0.0F);
     std::atomic<std::uint32_t> progress{0};
-    std::atomic<bool> in_process{false};
     std::thread audio([&] {
         for (std::uint32_t b = 0; b < blocks; ++b) {
-            in_process.store(true, std::memory_order_seq_cst);
             par_runner.engine().process(input.data() + b * cap, out.data() + b * cap, cap);
-            in_process.store(false, std::memory_order_seq_cst);
             progress.fetch_add(1U, std::memory_order_seq_cst);
         }
     });
-    // 等第一块建立 +1 block 延迟；再用 atomic 标志握手确认调用 stop 时
-    // 音频线程正位于 Engine::process() 内（cap=256 放大单次调用窗口）。
     while (progress.load(std::memory_order_seq_cst) < 1U) std::this_thread::yield();
-    bool stop_overlapped = false;
-    while (progress.load(std::memory_order_seq_cst) < blocks) {
-        if (in_process.load(std::memory_order_seq_cst) &&
-            in_process.load(std::memory_order_seq_cst)) {
-            stop_overlapped = true;
-            break;
-        }
-        std::this_thread::yield();
-    }
-    service.stop(); // 与音频线程中的 process() 并发
+    service.stop();
     audio.join();
     bool ok = true;
     bool signal = false;
@@ -1043,9 +1178,9 @@ void test_pipeline_audio_stop() {
         signal = signal || std::fabs(want) > 1e-5F;
     }
     par_runner.engine().set_nam_parallel(nullptr, false, 0U);
-    check(progress.load(std::memory_order_seq_cst) == blocks && stop_overlapped && ok && signal,
-          "音频线程运行中 ParallelService::stop（stop 时 process 在途）：有界返回且输出保持延迟");
+    check(ok && signal, "音频线程运行中 ParallelService::stop：并发 stop 后输出保持延迟");
 }
+#endif
 #endif
 
 void test_reinit_failure_safety() {
@@ -1488,7 +1623,10 @@ int run_all() {
     test_split_single_thread();
     test_parallel_service_safety();
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
-    test_parallel_stop_lost_wakeup_stress();
+    test_parallel_submit_stop_stress();
+#endif
+#if NAM_A2_HELION_PARALLEL_AVAILABLE && defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+    test_parallel_stop_lost_wakeup_window();
 #endif
     test_pipeline_mixed_blocks();
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
@@ -1515,7 +1653,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--pipeline-mixed") == 0) {
         test_parallel_service_safety();
 #if NAM_A2_HELION_PARALLEL_AVAILABLE
-        test_parallel_stop_lost_wakeup_stress();
+        test_parallel_submit_stop_stress();
+#endif
+#if NAM_A2_HELION_PARALLEL_AVAILABLE && defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+        test_parallel_stop_lost_wakeup_window();
 #endif
         test_pipeline_mixed_blocks();
 #if NAM_A2_HELION_PARALLEL_AVAILABLE

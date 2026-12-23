@@ -132,4 +132,14 @@ class ParallelService {
     std::uint32_t core_{0};
 };
 
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+namespace detail {
+using ParallelTestHook = void (*)();
+// 测试专用同步钩子：仅 NAM_A2_HELION_TESTING 构建可见（fork 测试开启；
+// Helion 后端 OFF 测试时不定义，不影响生产库/符号门禁）。
+void set_parallel_idle_test_hook(ParallelTestHook hook) noexcept;
+void set_parallel_stop_join_test_hook(ParallelTestHook hook) noexcept;
+} // namespace detail
+#endif
+
 } // namespace nam_a2::helion

@@ -20,6 +20,19 @@
 
 namespace nam_a2::helion {
 
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+namespace detail {
+ParallelTestHook g_parallel_idle_test_hook = nullptr;
+ParallelTestHook g_parallel_stop_join_test_hook = nullptr;
+void set_parallel_idle_test_hook(ParallelTestHook hook) noexcept {
+    g_parallel_idle_test_hook = hook;
+}
+void set_parallel_stop_join_test_hook(ParallelTestHook hook) noexcept {
+    g_parallel_stop_join_test_hook = hook;
+}
+} // namespace detail
+#endif
+
 void parallel_relax_slow() noexcept {
 #if defined(NAM_A2_HELION_PARALLEL_PTHREAD)
     // 20 µs 足够让同核的 CFS 线程拿到时间片；正常实时路径不会走到这里。
@@ -125,6 +138,10 @@ void ParallelService::stop() noexcept {
     }
     // 此时没有发布者，且 state != Running；worker 排空队列后看到 stop_ 退出。
     stop_.store(true, std::memory_order_seq_cst);
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+    if (detail::g_parallel_stop_join_test_hook != nullptr)
+        detail::g_parallel_stop_join_test_hook();
+#endif
     pthread_join(thread_, nullptr);
     has_thread_.store(false, std::memory_order_release);
     head_.store(0U, std::memory_order_relaxed);
@@ -177,6 +194,10 @@ void ParallelService::run() noexcept {
     for (;;) {
         const std::uint32_t t = tail_.load(std::memory_order_relaxed);
         if (t == head_.load(std::memory_order_acquire)) {
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+            if (detail::g_parallel_idle_test_hook != nullptr)
+                detail::g_parallel_idle_test_hook();
+#endif
             if (stop_.load(std::memory_order_acquire)) {
                 // 看到 stop_ 后必须重新 acquire 读取 head_ 才能退出：worker 可能
                 // 在读到“空队列”后被抢占，期间音频线程 publish 并完成

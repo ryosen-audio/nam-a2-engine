@@ -56,6 +56,12 @@ if(NOT TARGET nam_a2_namb)
 endif()
 target_link_libraries(nam_a2_helion_a7 PUBLIC nam_a2_namb)
 
+# 测试专用同步钩子（确定性并发交错测试）；Helion 后端关闭本扩展测试时
+# 不定义该宏，生产库与 freestanding 符号闭合不受影响。
+if(NAM_A2_HELION_A7_TESTS)
+    target_compile_definitions(nam_a2_helion_a7 PUBLIC NAM_A2_HELION_TESTING=1)
+endif()
+
 if(NAM_A2_HELION_FREESTANDING)
     target_compile_definitions(nam_a2_helion_a7 PUBLIC NAM_A2_HELION_FREESTANDING=1)
 endif()

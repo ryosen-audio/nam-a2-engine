@@ -16,6 +16,15 @@ namespace nam_a2::helion {
 
 using namespace detail;
 
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+namespace detail {
+EngineProcessTestHook g_engine_process_test_hook = nullptr;
+void set_engine_process_test_hook(EngineProcessTestHook hook) noexcept {
+    g_engine_process_test_hook = hook;
+}
+} // namespace detail
+#endif
+
 // ---------------------------------------------------------------- 生命周期
 
 std::size_t Engine::arena_bytes(std::uint32_t max_frames) noexcept {
@@ -418,6 +427,9 @@ void Engine::process_pipeline_fallback(const float* in, float* out, std::size_t 
 }
 
 void Engine::process(const float* in, float* out, std::size_t n) noexcept {
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+    if (detail::g_engine_process_test_hook != nullptr) detail::g_engine_process_test_hook();
+#endif
     if (n > max_frames_) n = max_frames_;
     if (out == nullptr || n == 0) return;
 

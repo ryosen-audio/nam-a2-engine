@@ -78,6 +78,11 @@ static_assert(receptive_field() == kPrewarmSamples);
 
 namespace detail {
 class Workspace;
+#if defined(NAM_A2_HELION_TESTING) && NAM_A2_HELION_TESTING
+using EngineProcessTestHook = void (*)();
+// 测试专用：在 Engine::process 入口调用，用于确定性验证 stop 与在途 process 重叠。
+void set_engine_process_test_hook(EngineProcessTestHook hook) noexcept;
+#endif
 } // namespace detail
 
 // 精度档位。两种档位共享同一份模型权重与环形几何，随时可在控制线程切换：

@@ -144,9 +144,9 @@ nam_a2_helion_full_process(&inst, in, out, frames);
     不在当前允许 affinity 掩码内的 core。
 - `Model::init` / `Engine::init` / `FullInt16::allocate` 失败时清空存储指针并
   回到可安全调用的空状态（`process` 输出静音、`reset/prewarm/set_precision`
-  不崩）；之后可用足够 arena 再次初始化。`Model::process`、`Model::process_tail`/
-  `process_split`、`FullInt16::process`/`process_tail` 以及非 ARMv7 的
-  `FullInt16` stub 都在任何空指针/未 ready 提前返回之前先执行
+  不崩）；之后可用足够 arena 再次初始化。`Model::process`、`Model::process_prefix`/
+  `process_tail`/`process_split`、`FullInt16::process`/`process_prefix`/`process_tail`
+  以及非 ARMv7 的 `FullInt16` stub 都在任何空指针/未 ready 提前返回之前先执行
   `n = min(n, max_frames)`；invalid/空输入只写最多 `max_frames` 个零，不按原始
   `n` 越界写。
 
@@ -180,10 +180,13 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
   `reset()` 清除 fallback 并恢复并行路径；直接 `ParallelService::stop()` 后
   在途 tail 完成、drain 有界返回、`parallel_active` 回退且 pending 输出可取回；
   `ParallelService` 并发 stop：音频线程持续 submit 时 stop 有界返回、已接受
-  任务全部执行并写回 done、stop 后拒绝新 submit、重新 start 可恢复；400 轮
-  submit/stop 并发压力交错覆盖 worker 空闲分支丢任务窗口；音频线程运行
-  `Engine::process`（atomic 标志握手确认 stop 时 process 在途）中并发 stop
-  输出仍保持 `max_frames` 延迟；
+  任务全部执行并写回 done、stop 后拒绝新 submit、重新 start 可恢复；并发
+  submit/stop 压力测试（不宣称确定性命中窗口）+ `NAM_A2_HELION_TESTING`
+  测试专用钩子确定性交错（worker 在空闲分支 head 空读后暂停、发布任务、
+  stop 置 `stop_` 后暂停在 join 前再放行）验证旧实现丢任务窗口已被捕获；
+  音频线程运行 `Engine::process` 中并发 stop 由 `NAM_A2_HELION_TESTING`
+  入口钩子确定性确认 stop 时 process 在途，并验证输出保持 `max_frames` 延迟；
+  另验证同档位 `set_precision` 在途 tail/fallback 下幂等不打断；
 - 截断/边界 guard：`Model::process`/`process_tail`/`process_prefix`/`process_split`
   与 `FullInt16` stub/ARM `process`/`process_prefix`/`process_tail` 用
   “恰好 max_frames 输出区 + 紧邻 guard”验证有效输入及无效路径 `n > max_frames`、
@@ -301,6 +304,10 @@ ctest --test-dir build-helion -R helion_a7 --output-on-failure
 - `NAM_A2_HELION_SCALAR` 不是 CMake 选项，而是预处理宏，需通过
   `-DCMAKE_CXX_FLAGS="-DNAM_A2_HELION_SCALAR=1"`（C/C++ 同值）传入；
   `run-armv7-qemu.sh` 内部即以此方式配置标量参考构建。
+- `NAM_A2_HELION_TESTING=1` 是编译期测试宏：`NAM_A2_HELION_A7_TESTS=ON` 时由
+  `extensions/helion-a7/CMakeLists.txt` 自动定义，仅启用确定性并发测试钩子
+  （Engine::process 入口、ParallelService 空闲/stop-join 暂停点）；Helion
+  后端关闭扩展测试时不会定义，不进入生产库/符号门禁。
 
 若上游修改了 `test/accuracy/accuracy.c` / `reference/a2_reference.c` 的接口，
 只需同步 `extensions/helion-a7/CMakeLists.txt` 的测试源路径；官方内核不需要重写。
